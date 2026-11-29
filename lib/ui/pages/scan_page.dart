@@ -79,7 +79,7 @@ class _ScanPageState extends ConsumerState<ScanPage> {
                 if (loggedIn) ...[
                   SectionCard(
                     title: '扫描选项',
-                    description: '这些选项只对**本次**扫描生效，不会写进设置。',
+                    description: '这些选项只对本次扫描生效，不会写进设置。',
                     child: Column(
                       children: [
                         _SwitchRow(
@@ -92,7 +92,7 @@ class _ScanPageState extends ConsumerState<ScanPage> {
                         _SwitchRow(
                           label: '扫描后清理失效记录',
                           hint: '把网盘侧已删除的文件从媒体库里移除。'
-                              '只在**完整扫完**时才执行，中途取消不会误删。',
+                              '只在完整扫完时才执行，中途取消不会误删。',
                           value: _pruneStale,
                           enabled: !scan.running,
                           onChanged: (v) => setState(() => _pruneStale = v),
@@ -100,6 +100,40 @@ class _ScanPageState extends ConsumerState<ScanPage> {
                         _ScrapeHint(
                           canScrape: settings?.canScrapeOnline ?? false,
                           autoScrape: settings?.canAutoScrape ?? false,
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  SectionCard(
+                    title: '检查失效文件',
+                    description: '媒体库只是网盘的一份索引：你在网盘里删掉的文件，'
+                        '它不会自己知道，点开才会报「文件打不开了」。'
+                        '这一项会主动核对一遍，把已经不在网盘上的文件找出来，'
+                        '再由你确认是否从媒体库移除。',
+                    child: Row(
+                      children: [
+                        OutlinedButton.icon(
+                          onPressed: scan.running
+                              ? null
+                              : () => context.push('/presence'),
+                          icon: const Icon(
+                            Icons.travel_explore_rounded,
+                            size: 17,
+                          ),
+                          label: const Text('去检查'),
+                        ),
+                        const SizedBox(width: 12),
+                        const Expanded(
+                          child: Text(
+                            '全程只读网盘，不会修改或删除网盘上的文件；'
+                            '按目录核对，几百个目录通常要几分钟。',
+                            style: TextStyle(
+                              fontSize: 11,
+                              height: 1.6,
+                              color: AppTheme.dim,
+                            ),
+                          ),
                         ),
                       ],
                     ),

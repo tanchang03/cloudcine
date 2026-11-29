@@ -13,6 +13,7 @@ import '../pages/downloads_page.dart';
 import '../pages/folder_page.dart';
 import '../pages/library_page.dart';
 import '../pages/player_page.dart';
+import '../pages/presence_check_page.dart';
 import '../pages/scan_page.dart';
 import '../pages/settings_page.dart';
 import '../pages/splash_page.dart';
@@ -105,6 +106,14 @@ final routerProvider = Provider<GoRouter>((ref) {
 
       // 诊断日志同样是全屏页：它是排查工具，不是产品功能的一级入口。
       GoRoute(path: '/diagnostics', builder: (_, __) => const DiagnosticsPage()),
+
+      // 「检查失效文件」是扫描的**一次性维护动作**，不是一级入口：
+      // 它属于「偶尔跑一次」，进侧栏只会让那六项变得更挤。
+      // 入口在扫描页与媒体库的「更多」菜单里。
+      GoRoute(
+        path: '/presence',
+        builder: (_, __) => const PresenceCheckPage(),
+      ),
 
       // 观影日记详情：从日记列表点进去的一层（返回回到日记页）。
       // 参数走 query：`id` 是 `DiaryEntry.id`（稳定主键，非 workKey）。

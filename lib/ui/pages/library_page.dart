@@ -388,6 +388,14 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
         label: '重扫',
         onPressed: rescanAction,
       ),
+      // 「查失效」是**只读的核对**，与「重扫」不是一件事：重扫会重新遍历
+      // 整个网盘并重建索引（几十分钟），这一个只核对已有条目还在不在
+      // （按目录数计，几分钟），而且不改网盘、不改游标。
+      _HeaderAction(
+        icon: Icons.travel_explore_rounded,
+        label: '查失效',
+        onPressed: busyScanning ? null : () => context.push('/presence'),
+      ),
       _HeaderAction(
         icon: Icons.checklist_rounded,
         label: '选择',
