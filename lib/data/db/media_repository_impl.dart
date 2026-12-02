@@ -663,6 +663,31 @@ class DriftMediaRepository implements MediaRepository {
     await (_db.update(t)..where((x) => x.key.isIn(keys))).write(
       MediaWorksCompanion(mergedInto: Value(targetKey)),
     );
+
+    // 源作品上已有的播放时间必须搬到目标作品上来。
+    //
+    // 折叠之后列表 / 「最近播放」/ 角标都只看**目标**那一行，而
+    // `media_items.group_key` 不搬 —— 源行上那个 `last_played_at` 就此
+    // 变成没人读的孤儿。表现是「昨天刚看完，今天自动归一之后那部片从
+    // 最近播放里消失了」。`markPlayed` 只管得着**合并之后**的播放，
+    // 合并之前攒下的这些只能在这里补。
+    //
+    // 取 MAX（只前进）：目标自己可能已经因为别的播放而更新过。
+    final playedRows = await (_db.selectOnly(t)
+          ..addColumns([t.lastPlayedAt])
+          ..where(t.key.isIn(keys) & t.lastPlayedAt.isNotNull()))
+        .get();
+    DateTime? latest;
+    for (final r in playedRows) {
+      final at = r.read(t.lastPlayedAt);
+      if (at != null && (latest == null || at.isAfter(latest))) latest = at;
+    }
+    if (latest != null &&
+        (target.lastPlayedAt == null ||
+            latest.isAfter(target.lastPlayedAt!))) {
+      await (_db.update(t)..where((x) => x.key.equals(targetKey)))
+          .write(MediaWorksCompanion(lastPlayedAt: Value(latest)));
+    }
     return keys.length;
   }
 
@@ -786,11 +811,61 @@ class DriftMediaRepository implements MediaRepository {
     _progress?.recordPlayed(itemId, at);
 
     final item = await itemById(itemId);
-    if (item != null) {
-      await (_db.update(_db.mediaWorks)
-            ..where((t) => t.key.equals(item.groupKey)))
-          .write(MediaWorksCompanion(lastPlayedAt: Value(at)));
+    if (item == null) return;
+
+    // ⛔ 不能只写 `item.groupKey` 那一行。归一（`mergeWorksInto`）之后
+    //    `media_items.group_key` **仍指向源作品**，而用户在列表里看到的、
+    //    「最近播放」筛选与排序读的都是**目标**作品那一行。只写源行的话，
+    //    播一部被折叠过的片子，目标作品的 `last_played_at` 一直不动 ——
+    //    表现就是「昨天看的那部片根本不进最近播放 / 排不到最前面」，
+    //    而详情页里每一集的进度条却都是对的（那读的是 item 级）。
+    //
+    // 源行照写：撤销合并之后它要能自己站住（与 `merged_into` 保留原行的
+    // 设计一致）。目标行只前进不后退：一次较旧的回填不该把更晚的播放顶掉。
+    await _setWorkPlayed(item.groupKey, at);
+    final targetKey = await _mergedTargetOf(item.groupKey);
+    if (targetKey != null && targetKey != item.groupKey) {
+      await _setWorkPlayed(targetKey, at, onlyForward: true);
     }
+  }
+
+  /// 把 [key] 那一部作品的 `last_played_at` 写到 [at]。
+  ///
+  /// [onlyForward] 为真时只前进（目标作品可能已经被更晚的一次播放写过）。
+  /// 作品行不存在时静默跳过 —— 播放中「移除整部」是允许的，那里不该抛。
+  Future<void> _setWorkPlayed(
+    String key,
+    DateTime at, {
+    bool onlyForward = false,
+  }) async {
+    final t = _db.mediaWorks;
+    if (onlyForward) {
+      final row = await (_db.selectOnly(t)
+            ..addColumns([t.lastPlayedAt])
+            ..where(t.key.equals(key))
+            ..limit(1))
+          .getSingleOrNull();
+      if (row == null) return;
+      final old = row.read(t.lastPlayedAt);
+      if (old != null && !at.isAfter(old)) return;
+    }
+    await (_db.update(t)..where((x) => x.key.equals(key)))
+        .write(MediaWorksCompanion(lastPlayedAt: Value(at)));
+  }
+
+  /// 顺着「折叠」走一跳：若 [key] 被折进了别的作品，返回那个目标的 key；
+  /// 否则返回 `null`（它自己就是列表里那一行）。
+  ///
+  /// 折叠不允许成链（见 `mergeWorksInto`），所以一跳就够。
+  Future<String?> _mergedTargetOf(String key) async {
+    final t = _db.mediaWorks;
+    final row = await (_db.selectOnly(t)
+          ..addColumns([t.mergedInto])
+          ..where(t.key.equals(key))
+          ..limit(1))
+        .getSingleOrNull();
+    final target = row?.read(t.mergedInto);
+    return (target == null || target.isEmpty) ? null : target;
   }
 
   @override
@@ -951,11 +1026,20 @@ class DriftMediaRepository implements MediaRepository {
       //    会一直是空的 —— 而详情页里每集的进度条却是对的，看起来像两套数据。
       //
       //    只按**已有值**重算（`COALESCE` 兜底保留旧值），不发明时间。
+      //
+      //    ⛔ 必须**穿透折叠**：归一不改 `media_items.group_key`，被折走的
+      //    那些文件仍挂在源作品名下。只算自己名下的文件的话，从另一台设备
+      //    同步回来的播放记录永远落不到目标行上 —— 与 `markPlayed` 漏写
+      //    目标行是同一类问题（「最近播放」里少一部，别处全对）。
       if (changed > 0) {
         await _db.customStatement('''
           UPDATE media_works SET last_played_at = COALESCE((
             SELECT MAX(mi.last_played_at) FROM media_items mi
             WHERE mi.group_key = media_works.key
+               OR mi.group_key IN (
+                 SELECT s.key FROM media_works s
+                 WHERE s.merged_into = media_works.key
+               )
           ), last_played_at)
         ''');
       }

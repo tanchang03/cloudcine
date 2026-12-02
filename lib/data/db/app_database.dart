@@ -455,6 +455,38 @@ class AppDatabase extends _$AppDatabase {
             'ON media_items(group_key, provider)',
           );
 
+          // ⚠️ **数据修复（幂等，每次打开都跑，修好之后是零操作）**。
+          //
+          // v19 及更早的版本里，`markPlayed` 只写 `item.groupKey` 那一行
+          // 作品。归一之后 `media_items.group_key` 仍指向**源**作品，而列表 /
+          // 「最近播放」读的都是**目标**作品那一行 —— 于是「播了被折叠过的
+          // 片子」时目标行的 `last_played_at` 一直不动，那部片要么根本不进
+          // 最近播放，要么按一个很旧的时间排在后面（实测：目标行为 NULL、
+          // 源行是昨晚 22:46）。
+          //
+          // 写路径与 `mergeWorksInto` 已经修好（见 `markPlayed`），这一条
+          // 负责把**已经写坏的历史数据**补回来：把每个目标从它名下源作品
+          // 里取最晚的一个播放时间。`WHERE` 只在「真的存在更晚的源行」时
+          // 才命中，所以正常情况下不写任何一行。
+          //
+          // 为什么不升 `schemaVersion`：这是**数据**修复，不是表结构变化，
+          // 不该动 PC↔电视的 schema 契约（见上面 v17 / v18 的跨端注释）。
+          await customStatement('''
+            UPDATE media_works SET last_played_at = (
+              SELECT MAX(s.last_played_at) FROM media_works s
+              WHERE s.merged_into = media_works.key
+                AND s.last_played_at IS NOT NULL
+            )
+            WHERE merged_into IS NULL
+              AND EXISTS (
+                SELECT 1 FROM media_works s
+                WHERE s.merged_into = media_works.key
+                  AND s.last_played_at IS NOT NULL
+                  AND (media_works.last_played_at IS NULL
+                       OR s.last_played_at > media_works.last_played_at)
+              )
+          ''');
+
           // ⚠️ 这里的耗时**不是**「打开数据库花了多久」，而是「从申请打开到
           // 真正打开」—— `NativeDatabase.createInBackground` 是**懒**的，
           // 迁移与 `beforeOpen` 都发生在**第一次查询**时。所以这条记录要

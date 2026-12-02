@@ -2,8 +2,10 @@ import 'package:cloudcine/core/utils/filename_parser.dart';
 import 'package:cloudcine/core/utils/media_category.dart';
 import 'package:cloudcine/data/db/app_database.dart';
 import 'package:cloudcine/data/db/media_repository_impl.dart';
+import 'package:cloudcine/domain/adapters/media_repository.dart';
 import 'package:cloudcine/domain/entities/drive_provider.dart';
 import 'package:cloudcine/domain/entities/media_work.dart';
+import 'package:cloudcine/domain/services/playback_progress.dart';
 import 'package:drift/drift.dart' show Value;
 import 'package:flutter_test/flutter_test.dart';
 
@@ -184,6 +186,76 @@ void main() {
       expect(list, hasLength(1));
       expect(counts[2023], list.length,
           reason: '角标与列表对不上时，用户点一下就会看到一个空列表。');
+    });
+  });
+
+  group('播放记录穿透折叠', () {
+    test('播被折叠的源作品，目标作品进入「最近播放」', () async {
+      await seedPair();
+      await repo.mergeWorksInto('a', ['b']);
+
+      final watched = DateTime(2026, 10, 3, 21, 30);
+      await repo.markPlayed('quark:fb1', watched);
+
+      final list = await repo.listWorks(
+        playedOnly: true,
+        sort: WorkSort.recentPlayed,
+      );
+      expect(list.map((w) => w.key), ['a'],
+          reason: '`media_items.group_key` 仍指向源作品 b，而列表里只有目标 a。'
+              '播放记录只写 b 的话，用户昨天看的那部片根本不会出现在'
+              '「最近播放」里 —— 而且详情页每集的进度条都是对的，'
+              '看起来完全不像播放记录丢了。');
+      expect(list.single.lastPlayedAt, watched);
+    });
+
+    test('合并之前播过的，合并之后目标作品仍然带着那个时间', () async {
+      await seedPair();
+      final watched = DateTime(2026, 10, 1, 22);
+      // 先播、后归一 —— 自动归一可能发生在用户看完之后的某次扫描里。
+      await repo.markPlayed('quark:fb1', watched);
+      await repo.mergeWorksInto('a', ['b']);
+
+      expect((await repo.workByKey('a'))!.lastPlayedAt, watched,
+          reason: '折叠后用户只看得到目标行；源行上的播放时间不搬过来的话，'
+              '「昨天看的片子，今天归一之后从最近播放里消失了」。');
+      expect((await repo.listWorks(playedOnly: true)).single.key, 'a');
+    });
+
+    test('合并时不会把目标更晚的播放时间顶回旧的', () async {
+      await seedPair();
+      final recent = DateTime(2026, 10, 5, 20);
+      final older = DateTime(2026, 10, 1, 20);
+      await repo.markPlayed('quark:fa1', recent);
+      await repo.markPlayed('quark:fb1', older);
+      await repo.mergeWorksInto('a', ['b']);
+
+      expect((await repo.workByKey('a'))!.lastPlayedAt, recent);
+    });
+
+    test('从另一台设备同步回来的播放记录也穿透折叠', () async {
+      await seedPair();
+      await repo.mergeWorksInto('a', ['b']);
+
+      const sec = 1_700_000_000;
+      final book = ProgressBook()
+        ..put(
+          'quark:fb1',
+          const ProgressEntry(
+            resumeMs: 60_000,
+            maxMs: 60_000,
+            playedAtSec: sec,
+            updatedAtSec: sec,
+          ),
+        );
+      await repo.applyProgressSnapshot(book);
+
+      expect(
+        (await repo.workByKey('a'))!.lastPlayedAt,
+        DateTime.fromMillisecondsSinceEpoch(sec * 1000),
+        reason: '回填按 `mi.group_key = works.key` 重算作品时间；'
+            '不穿透折叠的话，另一台设备看的集永远落不到目标作品上。',
+      );
     });
   });
 

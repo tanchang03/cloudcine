@@ -1282,6 +1282,7 @@ class InMemoryMediaRepository implements MediaRepository {
     if (target == null) return 0;
 
     var changed = 0;
+    DateTime? latest;
     for (final key in sourceKeys) {
       if (key == targetKey) continue;
       final src = _works[key];
@@ -1289,7 +1290,20 @@ class InMemoryMediaRepository implements MediaRepository {
       // 已经折走了、或它自己就是别人的目标 —— 都不许再折（防成链）。
       if (src.isMergedAway) continue;
       _works[key] = src.copyWith(mergedInto: targetKey);
+      final played = src.lastPlayedAt;
+      if (played != null && (latest == null || played.isAfter(latest))) {
+        latest = played;
+      }
       changed++;
+    }
+
+    // 折叠之后用户只看得到目标行 —— 源行上已有的播放时间要搬过来，
+    // 否则「昨天刚看完、今天自动归一」的片子会从最近播放里消失
+    // （与 drift 实现同一口径）。
+    if (latest != null &&
+        (target.lastPlayedAt == null ||
+            latest.isAfter(target.lastPlayedAt!))) {
+      _works[targetKey] = _works[targetKey]!.copyWith(lastPlayedAt: latest);
     }
     return changed;
   }
@@ -1398,10 +1412,25 @@ class InMemoryMediaRepository implements MediaRepository {
     // 只写 item 级那份的话，用这个替身写的测试里那一栏**永远是空的**，而真机
     // 上是好的 —— 这种「替身比真身弱」的差异不会让测试变红，只会让它给出
     // 错误的信心（比如「空态逻辑看着没问题」）。
+    //
+    // ⛔ 还必须**顺着折叠**写到目标作品那一行：归一只改 `mergedInto`，
+    //    不改 `media_items.group_key`，而「最近播放」只看目标行。只写源行
+    //    的话，播一部被折叠过的片子，目标行的时间戳永远不动 —— 那部片
+    //    不会出现在最近播放里（与 drift 实现同一口径）。
     final key = _items[itemId]?.groupKey;
     if (key == null) return;
     final work = _works[key];
     if (work != null) _works[key] = work.copyWith(lastPlayedAt: at);
+
+    final target = work?.mergedInto;
+    if (target != null && target.isNotEmpty && target != key) {
+      final t = _works[target];
+      // 只前进：目标可能已经被更晚的一次播放写过。
+      if (t != null &&
+          (t.lastPlayedAt == null || at.isAfter(t.lastPlayedAt!))) {
+        _works[target] = t.copyWith(lastPlayedAt: at);
+      }
+    }
   }
 
   @override
@@ -1479,9 +1508,22 @@ class InMemoryMediaRepository implements MediaRepository {
           _played[e.key] = played;
           // 作品行上的那一列也要跟（与 `markPlayed` 同一口径），
           // 否则「最近播放」那一栏用这个替身写测试时永远是空的。
+          //
+          // 同样要**顺着折叠**写到目标行：从另一台设备同步回来的播放
+          // 记录，条目仍挂在源作品名下（归一只改 `mergedInto`），
+          // 只写源行的话目标作品永远进不了最近播放。
           final w = _works[item.groupKey];
           if (w != null) {
             _works[item.groupKey] = w.copyWith(lastPlayedAt: played);
+            final target = w.mergedInto;
+            if (target != null && target.isNotEmpty && target != item.groupKey) {
+              final t = _works[target];
+              if (t != null &&
+                  (t.lastPlayedAt == null ||
+                      played.isAfter(t.lastPlayedAt!))) {
+                _works[target] = t.copyWith(lastPlayedAt: played);
+              }
+            }
           }
           touched = true;
         }

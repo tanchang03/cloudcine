@@ -152,6 +152,28 @@ class LibraryDb(
         } else if (created > 0 || added > 0) {
             Log.i(TAG, "索引库已对齐 v${LibrarySchema.VERSION}（补建 $created 表、$added 列）")
         }
+
+        // ⚠️ **数据修复（幂等，修好之后是零操作）**，与 PC 端
+        //    `AppDatabase.beforeOpen` 里那条逐字一致。
+        //
+        // 旧版 `markPlayed` 只写源作品行，归一之后目标行的
+        // `last_played_at` 可能一直是空的（源行却是昨晚）。写路径已经修好，
+        // 这一条把**已经写坏的历史数据**补回来：每个目标取名下源作品里最晚
+        // 的播放时间。只有真的存在更晚的源行时才命中。
+        runCatching {
+            d.execSQL(
+                "UPDATE media_works SET last_played_at = (" +
+                    "SELECT MAX(s.last_played_at) FROM media_works s " +
+                    "WHERE s.merged_into = media_works.key " +
+                    "AND s.last_played_at IS NOT NULL) " +
+                    "WHERE merged_into IS NULL AND EXISTS (" +
+                    "SELECT 1 FROM media_works s " +
+                    "WHERE s.merged_into = media_works.key " +
+                    "AND s.last_played_at IS NOT NULL " +
+                    "AND (media_works.last_played_at IS NULL " +
+                    "OR s.last_played_at > media_works.last_played_at))",
+            )
+        }.onFailure { Log.w(TAG, "播放记录穿透折叠修复失败：${it.message}") }
     }
 
     private fun userVersion(d: SQLiteDatabase): Int =
@@ -1596,6 +1618,28 @@ class LibraryDb(
             d.update("media_works", ContentValues().apply {
                 put("last_played_at", atSec)
             }, "key = ?", arrayOf(groupKey))
+
+            // ⛔ 还要顺着「折叠」写到**目标**作品那一行。
+            //
+            // 归一（PC 端 `mergeWorksInto`）之后 `media_items.group_key` 仍指向
+            // **源**作品，而列表 / 「最近播放」读的都是 `merged_into IS NULL` 的
+            // **目标**行。只写源行的话，播一部被折叠过的片子，目标行的时间戳
+            // 一直不动 —— 那部片不进最近播放，或按一个很旧的时间排在后面
+            // （PC 端 2026-12-01 实测：目标行 NULL、源行是昨晚 22:46）。
+            //
+            // 只前进不后退：目标行可能已经被更晚的一次播放写过。
+            val target = queryString(
+                d,
+                "SELECT merged_into FROM media_works WHERE key = ?",
+                arrayOf(groupKey),
+            )
+            if (!target.isNullOrEmpty() && target != groupKey) {
+                d.execSQL(
+                    "UPDATE media_works SET last_played_at = ? " +
+                        "WHERE key = ? AND (last_played_at IS NULL OR last_played_at < ?)",
+                    arrayOf<Any>(atSec, target, atSec),
+                )
+            }
         }
         // 写透到独立进度库。⛔ 时间戳口径是 **Unix 秒**，与上面那条 SQL 同一份
         // 值 —— 两处各算一次「现在」的话，同一秒里先后落盘的两份会差一秒，
@@ -1736,10 +1780,16 @@ class LibraryDb(
             }
 
             if (changed > 0) {
+                // ⛔ 必须**穿透折叠**（与 PC 端同一口径）：归一不改
+                //    `media_items.group_key`，被折走的文件仍挂在源作品名下。
+                //    只算自己名下的文件的话，从另一台设备同步回来的播放记录
+                //    永远落不到目标行上 —— 表现是「最近播放」里少一部。
                 d.execSQL(
                     "UPDATE media_works SET last_played_at = COALESCE((" +
                         "SELECT MAX(mi.last_played_at) FROM media_items mi " +
-                        "WHERE mi.group_key = media_works.key), last_played_at)",
+                        "WHERE mi.group_key = media_works.key " +
+                        "OR mi.group_key IN (SELECT s.key FROM media_works s " +
+                        "WHERE s.merged_into = media_works.key)), last_played_at)",
                 )
             }
             d.setTransactionSuccessful()

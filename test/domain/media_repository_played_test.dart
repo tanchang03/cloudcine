@@ -131,4 +131,37 @@ void main() {
       expect(list.single.lastPlayedAt, ts);
     });
   });
+
+  group('播放记录穿透折叠（与真库同一口径）', () {
+    test('播被折走的源作品，目标作品进入「最近播放」', () async {
+      final repo = InMemoryMediaRepository();
+      await repo.upsertWorks([work('目标'), work('别名')]);
+      await repo.upsertItems([item('目标', 'f1'), item('别名', 'f2')]);
+      await repo.mergeWorksInto('目标', ['别名']);
+
+      await repo.markPlayed('quark:f2', ts);
+
+      final list = await repo.listWorks(
+        playedOnly: true,
+        sort: WorkSort.recentPlayed,
+      );
+      expect(list.map((w) => w.key), ['目标'],
+          reason: '归一只改 `mergedInto`，文件的 `groupKey` 仍是别名。'
+              '只写别名那一行的话，列表里可见的目标作品永远不进这一栏；'
+              '替身与真库必须同口径，否则这类测试给出的是错误的信心。');
+      expect(list.single.lastPlayedAt, ts);
+    });
+
+    test('合并之前播过的，合并之后目标带着那个时间', () async {
+      final repo = InMemoryMediaRepository();
+      await repo.upsertWorks([work('目标'), work('别名')]);
+      await repo.upsertItems([item('目标', 'f1'), item('别名', 'f2')]);
+
+      final watched = ts.subtract(const Duration(days: 1));
+      await repo.markPlayed('quark:f2', watched);
+      await repo.mergeWorksInto('目标', ['别名']);
+
+      expect((await repo.workByKey('目标'))!.lastPlayedAt, watched);
+    });
+  });
 }
