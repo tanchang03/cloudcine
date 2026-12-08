@@ -363,9 +363,21 @@ class MediaFilenameParser {
         kind = MediaKind.episode;
         // 季集号来自**单个文件**，归组后它不再代表「这部剧的第几集」，
         // 而且 `E6` 这类故障代码正是从这里混进来的（事故现场）。
-        season = null;
-        episode = null;
-        episodeEnd = null;
+        //
+        // ⚠️ 例外：文件自己声明了**季号**（`S01E05`、`第2季 第5集`）时保留
+        //    季集号。那不是猜出来的编号，而是发布组的强约定；抹掉它会让
+        //    整部剧在详情页掉进「未标季」一格，38 集只能按文件名排。
+        //    2026-12-08 现场：《古·乐·风·华·录》的两个版本目录里都是
+        //    `S01E01…`，抹掉季号后两版 19 集叠在一起，用户完全分不清。
+        if (season == null) {
+          episode = null;
+          episodeEnd = null;
+        }
+        // 季号也可以只写在目录上：`/剧/第三季/01.mp4`。
+        // 目录本身是容器时，末级名就是这一集所属的季 —— 不取白不取。
+        if (season == null && effectiveDirName != null) {
+          season = DirectoryTitle.seasonOf(effectiveDirName);
+        }
       }
     }
 
@@ -380,7 +392,12 @@ class MediaFilenameParser {
     // 季集号**保留**：归到哪部剧与「是第几集」互不影响，UI 分层要用它。
     // 年份也保留（展示用），但进不了 key（剧集的 key 不含年份）。
     if (anchors != null && dirPath != null && dirPath.isNotEmpty) {
-      final anchor = anchors.anchorFor(dirPath);
+      final anchor = anchors.anchorFor(
+        dirPath,
+        // 文件自己声明是剧集（`S01E05` 等）时，允许「这个目录已经属于
+        // 那部剧」当证据 —— 见 `DirectoryAnchorIndex.anchorFor` 的文档。
+        allowSelf: kind == MediaKind.episode,
+      );
       if (anchor != null) {
         title = anchor.title;
         cjk = anchor.title;

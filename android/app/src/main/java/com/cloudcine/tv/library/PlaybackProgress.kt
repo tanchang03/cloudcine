@@ -248,7 +248,17 @@ data class WorkSkipEntry(
     /** 手标那一组最后一次被写入（Unix 秒）。`0` = 从没手标过。 */
     val manualUpdatedAtSec: Long = 0,
 
-    /** 学习出的片头**终点**（毫秒）。起点恒为 `0`（片头总在开头），不单独存。 */
+    /**
+     * 学习出的片头**起点**（毫秒）。
+     *
+     * ⛔ 旧模型只存终点、起点恒为 0。真实片源里大量片头在冷开场之后
+     *    （例如 2:40–3:00），只存终点会让 `[0, 3:00]` 跨设备同步过去。
+     *
+     * `null` 且 [learnedIntroEndMs] 非空 = 旧条目：按起点 0 解释。
+     */
+    val learnedIntroStartMs: Long? = null,
+
+    /** 学习出的片头**终点**（毫秒）。 */
     val learnedIntroEndMs: Long? = null,
 
     /** 学习出的片尾偏移（毫秒，距末尾）。 */
@@ -292,6 +302,7 @@ data class WorkSkipEntry(
             introEndMs = m.introEndMs,
             outroOffsetMs = m.outroOffsetMs,
             manualUpdatedAtSec = m.manualUpdatedAtSec,
+            learnedIntroStartMs = l.learnedIntroStartMs,
             learnedIntroEndMs = l.learnedIntroEndMs,
             learnedOutroOffsetMs = l.learnedOutroOffsetMs,
             learnedSamples = l.learnedSamples,
@@ -305,6 +316,7 @@ data class WorkSkipEntry(
             introEndMs == other.introEndMs &&
             outroOffsetMs == other.outroOffsetMs &&
             manualUpdatedAtSec == other.manualUpdatedAtSec &&
+            learnedIntroStartMs == other.learnedIntroStartMs &&
             learnedIntroEndMs == other.learnedIntroEndMs &&
             learnedOutroOffsetMs == other.learnedOutroOffsetMs &&
             learnedSamples == other.learnedSamples &&
@@ -322,6 +334,8 @@ data class WorkSkipEntry(
         introEndMs?.let { out["ie"] = it }
         outroOffsetMs?.let { out["oo"] = it }
         if (manualUpdatedAtSec > 0L) out["mu"] = manualUpdatedAtSec
+        // `li` = 学习出的片头起点。与 `le`（终点）、`lo`（片尾偏移）一组。
+        learnedIntroStartMs?.let { out["li"] = it }
         learnedIntroEndMs?.let { out["le"] = it }
         learnedOutroOffsetMs?.let { out["lo"] = it }
         if (learnedSamples > 0) out["ls"] = learnedSamples
@@ -355,6 +369,8 @@ data class WorkSkipEntry(
                 introEndMs = asLong(map["ie"]),
                 outroOffsetMs = asLong(map["oo"]),
                 manualUpdatedAtSec = asLong(map["mu"]) ?: 0L,
+                // 旧条目没有 `li`：保持 null，由写库那一侧按「起点 = 0」兜底。
+                learnedIntroStartMs = asLong(map["li"]),
                 learnedIntroEndMs = asLong(map["le"]),
                 learnedOutroOffsetMs = asLong(map["lo"]),
                 learnedSamples = asLong(map["ls"])?.coerceAtLeast(0L)?.toInt() ?: 0,

@@ -48,6 +48,20 @@ internal fun dirPathOf(path: String): String {
 }
 
 /**
+ * 上一级目录（**带尾斜杠**）；已经在根目录时返回 [ROOT_PATH]。
+ *
+ * ⛔ 与 [normalizeDirPath] 同一口径：入参两种形态都吃，出参一律带尾斜杠。
+ *    目录锚点（[DirAnchors]）要从内往外逐级上溯，这条规则只能有一份实现。
+ */
+internal fun parentDirPath(path: String): String {
+    val p = normalizeDirPath(path)
+    if (p == ROOT_PATH) return ROOT_PATH
+    val t = p.trimEnd('/')
+    val idx = t.lastIndexOf('/')
+    return if (idx <= 0) ROOT_PATH else t.substring(0, idx + 1)
+}
+
+/**
  * `dirPath` + `fileName` → 完整路径（`/电影/第一季/a.mkv`）。
  *
  * ⛔ 入参 `dirPath` 两种形态都吃（带 / 不带尾斜杠），因为调用方一半来自

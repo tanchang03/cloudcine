@@ -46,8 +46,16 @@ data class SkipSample(
     val itemId: String,
     val workKey: String,
     val kind: SkipKind,
-    /** 落点。片头 = 从开头跳到的位置；片尾 = 「不想再看」的位置。 */
+    /** 落点。片头 = 跳到的位置（终点）；片尾 = 「不想再看」的位置。 */
     val anchorMs: Long,
+    /**
+     * 片头样本的**跳转起点**；片尾 / 旧样本为 `null`。
+     *
+     * 旧模型假设片头总在开头，只存终点、起点写死 0。真实片源里大量片头在
+     * 冷开场之后（实测《黑岛监狱》2:40–3:00）—— 只存终点的话，学出来的
+     * 区间只能是 `[0, 3:00]`，自动跳一次会连带丢掉两分多钟正片。
+     */
+    val fromMs: Long? = null,
     /** 这次播放的总时长。 */
     val durationMs: Long,
     /** 负样本（用户撤销 / 回拖作废）。不参与聚合。 */
@@ -89,10 +97,17 @@ data class SkipAnchor(
     /**
      * 这次播放**是从哪儿开始的**。
      *
-     * 判片头必须用它：续播（从上次位置继续）时「0 → 落点」这个区间根本不
-     * 成立 —— 用户没看过那段，也就谈不上「跳过」。
+     * 判片头必须用它：续播（从上次位置继续）时「跳到落点」这个区间是否
+     * 完整、用户有没有看过起点之前的内容，都与它有关。
      */
     val playStartMs: Long,
+    /**
+     * 这次跳转的**起点**（`from → anchor`）；片尾 / 旧路径为 `null`。
+     *
+     * 片头不再假设「从 0 开始」：冷开场之后的片头（例如 2:40–3:00）必须
+     * 把起点也学出来，否则自动跳会从 0 跳到 3:00，连带丢掉正片。
+     */
+    val fromMs: Long? = null,
 ) {
     /** 落点距末尾的偏移。判片尾用它（各集片长不同，绝对时间不可比）。 */
     val offsetMs: Long get() = durationMs - anchorMs
@@ -134,6 +149,7 @@ class SkipAnchorCollector(
     private val minSeekDeltaMs: Long = SkipLearning.MIN_SEEK_DELTA_MS,
 ) {
     private var pendingMs: Long? = null
+    private var pendingFromMs: Long? = null
     private var pendingDurationMs: Long? = null
     private var playStartMs: Long = 0L
 
@@ -165,6 +181,7 @@ class SkipAnchorCollector(
     fun noteSeek(obs: SeekObservation) {
         // 任何一次 seek 都先作废上一个待确认落点：用户在那儿没停下来。
         pendingMs = null
+        pendingFromMs = null
         pendingDurationMs = null
 
         if (obs.rate != 1.0) return
@@ -173,6 +190,9 @@ class SkipAnchorCollector(
         if (obs.toMs - obs.fromMs < minSeekDeltaMs) return
 
         pendingMs = obs.toMs
+        // 起点与终点一起记：片头是**一段区间**，只留终点会让学出来的区间
+        // 永远从 0 开始（见 [SkipAnchor.fromMs]）。
+        pendingFromMs = obs.fromMs
         pendingDurationMs = obs.durationMs
     }
 
@@ -200,19 +220,23 @@ class SkipAnchorCollector(
 
         if (positionMs < pending) {
             pendingMs = null
+            pendingFromMs = null
             pendingDurationMs = null
             return null
         }
         if (positionMs - pending < stableWatchMs) return null
 
         val duration = pendingDurationMs ?: return null
+        val from = pendingFromMs
         pendingMs = null
+        pendingFromMs = null
         pendingDurationMs = null
 
         val anchor = SkipAnchor(
             anchorMs = pending,
             durationMs = duration,
             playStartMs = playStartMs,
+            fromMs = from,
         )
         if (SkipLearning.classify(anchor) != SkipKind.INTRO) return null
         if (introEmitted) return null
@@ -239,6 +263,7 @@ class SkipAnchorCollector(
      */
     fun noteEpisodeSwitch(positionMs: Long, durationMs: Long): SkipAnchor? {
         pendingMs = null
+        pendingFromMs = null
         pendingDurationMs = null
         if (durationMs <= 0L) return null
 
@@ -259,6 +284,7 @@ class SkipAnchorCollector(
      */
     fun reset() {
         pendingMs = null
+        pendingFromMs = null
         pendingDurationMs = null
         playStartMs = 0L
         introEmitted = false
@@ -266,13 +292,21 @@ class SkipAnchorCollector(
     }
 }
 
-/** 学习出的**片头**：`[0, end]`。 */
+/**
+ * 学习出的**片头**：`[start, end]`。
+ *
+ * ⛔ 起点不再恒为 0。旧模型假设「片头总在开头」，于是只学终点、起点写死 0；
+ *    真实剧集里大量片头在冷开场之后（实测《黑岛监狱》2:40–3:00），那样学出来
+ *    的 `[0, 3:00]` 自动跳一次会连带丢掉两分多钟正片。
+ */
 data class LearnedIntro(
-    /** 片头终点。起点恒为 `0`（片头总在开头）。 */
+    /** 片头起点。 */
+    val startMs: Long,
+    /** 片头终点。 */
     val endMs: Long,
     /** 参与聚合的样本数。 */
     val samples: Int,
-    /** 中位绝对偏差（MAD）—— 「各集落点有多集中」。越小越可信。 */
+    /** 中位绝对偏差（MAD）—— 取起点 / 终点两个 MAD 里较大的一个。 */
     val spreadMs: Long,
 )
 
@@ -344,8 +378,16 @@ data class SkipKindProgress(
      * 确认之前播放器什么都不会做。
      */
     val suggestionMs: Long?,
+    /**
+     * **低置信候选（片头）**：起点与终点都从样本里来。
+     *
+     * 与 [suggestionMs] 分开放：片头是一段**区间**（起点可以不是 0），片尾
+     * 仍然只有一个数（距末尾偏移）。合成一个 Long 会把片头起点藏回 0。
+     */
+    val introSuggestion: IntroMarker? = null,
 ) {
-    val hasSuggestion: Boolean get() = suggestionMs != null
+    val hasSuggestion: Boolean
+        get() = suggestionMs != null || introSuggestion != null
 
     /** 还差几条才能自动生效；已经 LEARNED 时为 0。 */
     val remaining: Int get() = if (collected >= needed) 0 else needed - collected
@@ -368,14 +410,24 @@ data class SkipLearningProgress(
      */
     fun outcomeFor(kind: SkipKind): SkipLearningOutcome {
         val p = of(kind)
+        if (kind == SkipKind.INTRO) {
+            val marker = p.introSuggestion ?: return SkipLearningOutcome()
+            return SkipLearningOutcome(
+                intro = LearnedIntro(
+                    startMs = marker.startMs,
+                    endMs = marker.endMs,
+                    samples = p.collected,
+                    spreadMs = p.spreadMs,
+                ),
+            )
+        }
         val value = p.suggestionMs ?: return SkipLearningOutcome()
         return SkipLearningOutcome(
-            intro = if (kind == SkipKind.INTRO)
-                LearnedIntro(endMs = value, samples = p.collected, spreadMs = p.spreadMs)
-            else null,
-            outro = if (kind == SkipKind.OUTRO)
-                LearnedOutro(offsetMs = value, samples = p.collected, spreadMs = p.spreadMs)
-            else null,
+            outro = LearnedOutro(
+                offsetMs = value,
+                samples = p.collected,
+                spreadMs = p.spreadMs,
+            ),
         )
     }
 }
@@ -424,11 +476,29 @@ object SkipLearning {
     // 分类窗口
     // ------------------------------------------------------------------
 
-    /** 片头落点的下界。比这更短的「片头」跳过去毫无意义，只是让画面抖一下。 */
+    /** 片头**终点**的下界。比这更短的「片头」跳过去毫无意义，只是让画面抖一下。 */
     const val INTRO_MIN_ANCHOR_MS: Long = 15_000L
 
-    /** 片头落点的上界。**再晚就不是片头了。** */
-    const val INTRO_MAX_ANCHOR_MS: Long = 3 * 60_000L
+    /**
+     * 片头**终点**的上界。**再晚就不是片头了。**
+     *
+     * 旧版写死 3 分钟，前提是「片头总在开头」。真实片源里冷开场之后的片头
+     * 常见于 2~8 分钟，所以上界放宽到 15 分钟（与 PC 端
+     * `IntroMarkerDetector.maxStart` 同口径）。
+     */
+    const val INTRO_MAX_END_MS: Long = 15 * 60_000L
+
+    /**
+     * **旧样本**（没有起点、语义固定为 `0 → anchor`）的终点上界。
+     *
+     * 单独留 3 分钟：旧样本本来就是按「片头在开头」采集的，跟着放宽会把
+     * 历史噪声带进新结论。等作品攒够 3 条带起点的新样本，旧样本自然淘汰。
+     */
+    const val INTRO_LEGACY_MAX_END_MS: Long = 3 * 60_000L
+
+    /** 片头区间本身的长度上下界（与文件章节那条路同口径）。 */
+    const val INTRO_MIN_LENGTH_MS: Long = 5_000L
+    const val INTRO_MAX_LENGTH_MS: Long = 10 * 60_000L
 
     /**
      * 只有起播位置早于这个值，才认为这一集是**从头起播**的。
@@ -491,10 +561,25 @@ object SkipLearning {
             return SkipKind.OUTRO
         }
 
-        // 片头必须**从头起播**：续播时用户没看过开头。
+        // 片头必须接近**从头起播**：续播到一集中间再拖一次，大概率是在找位置。
         if (anchor.playStartMs > FROM_START_MAX_MS) return null
+
+        val from = anchor.fromMs
+        if (from == null) {
+            // 旧样本 / 旧回报：语义固定是 `0 → anchor`。
+            if (anchor.anchorMs < INTRO_MIN_ANCHOR_MS) return null
+            if (anchor.anchorMs > INTRO_LEGACY_MAX_END_MS) return null
+            return SkipKind.INTRO
+        }
+
+        // 新样本：起点和终点都要在窗口里，且区间长度合理。这正是不再把
+        // `[0, end]` 硬当成片头的那一步 —— 2:40→3:00 学出来就是 2:40→3:00。
         if (anchor.anchorMs < INTRO_MIN_ANCHOR_MS) return null
-        if (anchor.anchorMs > INTRO_MAX_ANCHOR_MS) return null
+        if (anchor.anchorMs > INTRO_MAX_END_MS) return null
+        if (from > INTRO_MAX_END_MS) return null
+        val length = anchor.anchorMs - from
+        if (length < INTRO_MIN_LENGTH_MS) return null
+        if (length > INTRO_MAX_LENGTH_MS) return null
         return SkipKind.INTRO
     }
 
@@ -519,26 +604,25 @@ object SkipLearning {
      */
     fun progress(samples: List<SkipSample>): SkipLearningProgress =
         SkipLearningProgress(
-            intro = kindProgress(
-                samples, SkipKind.INTRO,
-                INTRO_MIN_ANCHOR_MS, INTRO_MAX_ANCHOR_MS, INTRO_MAX_SPREAD_MS,
-            ),
+            intro = introProgress(samples),
             outro = kindProgress(
                 samples, SkipKind.OUTRO,
                 OUTRO_MIN_OFFSET_MS, OUTRO_MAX_OFFSET_MS, OUTRO_MAX_SPREAD_MS,
             ),
         )
 
-    /** 学出片头区间（`[0, end]`）。认不出来返回 `null`。 */
+    /** 学出片头区间（`[start, end]`）。认不出来返回 `null`。 */
     fun learnIntro(samples: List<SkipSample>): LearnedIntro? {
-        val c = cluster(
-            positiveValues(samples, SkipKind.INTRO, intro = true),
-            INTRO_MIN_ANCHOR_MS, INTRO_MAX_ANCHOR_MS,
-        )
+        val c = introCluster(samples)
         if (c.count < MIN_SAMPLES) return null
         if (c.spreadMs > INTRO_MAX_SPREAD_MS) return null
         if (!c.withinWindow) return null
-        return LearnedIntro(endMs = c.center!!, samples = c.count, spreadMs = c.spreadMs)
+        return LearnedIntro(
+            startMs = c.startMs!!,
+            endMs = c.endMs!!,
+            samples = c.count,
+            spreadMs = c.spreadMs,
+        )
     }
 
     /** 学出片尾偏移。认不出来返回 `null`。 */
@@ -563,6 +647,73 @@ object SkipLearning {
     ): List<Long> = samples
         .filter { it.kind == kind && !it.negative }
         .map { if (intro) it.anchorMs else it.offsetMs }
+
+    /**
+     * 片头那一类的学习进度。
+     *
+     * 与片尾**不是同一套**：片尾只有一个值（距末尾偏移），片头是一段区间，
+     * 进度与候选都必须同时带上起点和终点。
+     */
+    private fun introProgress(samples: List<SkipSample>): SkipKindProgress {
+        val c = introCluster(samples)
+        val negative = samples.count { it.kind == SkipKind.INTRO && it.negative }
+        val status = statusOfRaw(c.count, c.spreadMs, c.withinWindow, INTRO_MAX_SPREAD_MS)
+        val suggestion = if (status == SkipLearnStatus.COLLECTING &&
+            c.startMs != null && c.endMs != null
+        ) {
+            IntroMarker(c.startMs, c.endMs)
+        } else {
+            null
+        }
+        return SkipKindProgress(
+            kind = SkipKind.INTRO,
+            collected = c.count,
+            negative = negative,
+            needed = MIN_SAMPLES,
+            status = status,
+            spreadMs = c.spreadMs,
+            suggestionMs = null,
+            introSuggestion = suggestion,
+        )
+    }
+
+    /**
+     * 片头样本 → 起点 / 终点两个中位数 + 各自 MAD。
+     *
+     * **优先只看带起点的新样本**：只要攒到一条，就说明采集侧已经能给出区间，
+     * 这时把旧样本按 `from = 0` 混进来只会把起点往 0 拽。一条新样本都没有时，
+     * 才整体退回旧语义（`0 → anchor`）。
+     */
+    private fun introCluster(samples: List<SkipSample>): IntroCluster {
+        val positive = samples.filter { it.kind == SkipKind.INTRO && !it.negative }
+        val modern = positive.filter { it.fromMs != null }
+        val chosen = if (modern.isNotEmpty()) modern else positive
+        if (chosen.isEmpty()) {
+            return IntroCluster(0, null, null, 0L, false)
+        }
+
+        val isLegacy = modern.isEmpty()
+        val starts = chosen.map { if (isLegacy) 0L else it.fromMs!! }
+        val ends = chosen.map { it.anchorMs }
+
+        val startCluster = cluster(starts, 0L, INTRO_MAX_END_MS)
+        val endCluster = cluster(
+            ends,
+            INTRO_MIN_ANCHOR_MS,
+            if (isLegacy) INTRO_LEGACY_MAX_END_MS else INTRO_MAX_END_MS,
+        )
+        val start = startCluster.center
+        val end = endCluster.center
+        val spread = max(startCluster.spreadMs, endCluster.spreadMs)
+
+        var within = start != null && end != null &&
+            startCluster.withinWindow && endCluster.withinWindow
+        if (within) {
+            val length = end!! - start!!
+            within = length >= INTRO_MIN_LENGTH_MS && length <= INTRO_MAX_LENGTH_MS
+        }
+        return IntroCluster(chosen.size, start, end, spread, within)
+    }
 
     private fun kindProgress(
         samples: List<SkipSample>,
@@ -592,11 +743,19 @@ object SkipLearning {
         )
     }
 
-    private fun statusOf(c: Cluster, maxSpreadMs: Long): SkipLearnStatus = when {
-        c.count == 0 -> SkipLearnStatus.NO_SAMPLES
-        c.spreadMs > maxSpreadMs -> SkipLearnStatus.TOO_SPREAD
-        !c.withinWindow -> SkipLearnStatus.OUT_OF_WINDOW
-        c.count >= MIN_SAMPLES -> SkipLearnStatus.LEARNED
+    private fun statusOf(c: Cluster, maxSpreadMs: Long): SkipLearnStatus =
+        statusOfRaw(c.count, c.spreadMs, c.withinWindow, maxSpreadMs)
+
+    private fun statusOfRaw(
+        count: Int,
+        spreadMs: Long,
+        withinWindow: Boolean,
+        maxSpreadMs: Long,
+    ): SkipLearnStatus = when {
+        count == 0 -> SkipLearnStatus.NO_SAMPLES
+        spreadMs > maxSpreadMs -> SkipLearnStatus.TOO_SPREAD
+        !withinWindow -> SkipLearnStatus.OUT_OF_WINDOW
+        count >= MIN_SAMPLES -> SkipLearnStatus.LEARNED
         else -> SkipLearnStatus.COLLECTING
     }
 
@@ -632,6 +791,15 @@ object SkipLearning {
     private data class Cluster(
         val count: Int,
         val center: Long?,
+        val spreadMs: Long,
+        val withinWindow: Boolean,
+    )
+
+    /** 片头的两个中位数（起点、终点）合在一起。 */
+    private data class IntroCluster(
+        val count: Int,
+        val startMs: Long?,
+        val endMs: Long?,
         val spreadMs: Long,
         val withinWindow: Boolean,
     )

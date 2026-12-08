@@ -702,6 +702,13 @@ class LibraryDb(
             put("work_key", sample.workKey)
             put("kind", sample.kind.dbName)
             put("anchor_ms", sample.anchorMs)
+            // 片头样本的跳转起点；片尾写 NULL（与旧样本的 NULL 语义互不干扰：
+            // 片头读 `from_ms`，片尾读 `offset_ms`）。
+            if (sample.kind == SkipKind.INTRO && sample.fromMs != null) {
+                put("from_ms", sample.fromMs)
+            } else {
+                putNull("from_ms")
+            }
             put("duration_ms", sample.durationMs)
             put("offset_ms", sample.offsetMs)
             put("negative", if (sample.negative) 1 else 0)
@@ -732,7 +739,7 @@ class LibraryDb(
     fun skipSamplesForWork(workKey: String): List<SkipSample> {
         val out = ArrayList<SkipSample>(16)
         require().rawQuery(
-            "SELECT id, item_id, work_key, kind, anchor_ms, duration_ms, " +
+            "SELECT id, item_id, work_key, kind, anchor_ms, from_ms, duration_ms, " +
                 "negative, device, created_at FROM skip_samples " +
                 "WHERE work_key = ? ORDER BY created_at ASC",
             arrayOf(workKey),
@@ -748,6 +755,7 @@ class LibraryDb(
                         workKey = c.str("work_key"),
                         kind = kind,
                         anchorMs = anchorMs,
+                        fromMs = c.longOrNull("from_ms"),
                         durationMs = durationMs,
                         negative = c.boolOrFalse("negative"),
                         device = c.str("device"),
@@ -783,10 +791,9 @@ class LibraryDb(
     ) {
         if (outcome.isEmpty) return
         val values = ContentValues().apply {
-            // 片头起点恒为 `0`（片头总在开头）。写成 `null` 会让
-            // `IntroMarker.fromMilliseconds` 把整条当没有 —— 于是「学出了片头
-            // 终点」和「什么都没学出来」在库里长得一样。
-            put("learned_intro_start_ms", if (outcome.intro == null) null else 0L)
+            // 片头起点来自聚合结果（可以不是 0 —— 冷开场之后的片头）。
+            // 只有终点学习出来、起点不可能单独为空：`LearnedIntro` 两列成对。
+            put("learned_intro_start_ms", outcome.intro?.startMs)
             put("learned_intro_end_ms", outcome.intro?.endMs)
             put("learned_outro_offset_ms", outcome.outro?.offsetMs)
             put("learned_samples", outcome.samples)
@@ -799,6 +806,7 @@ class LibraryDb(
         //    走的是 `ProgressSync` 那条独立通道（见 `WorkSkipEntry` 的类文档）。
         progress?.recordLearnedSkip(
             key,
+            introStartMs = outcome.intro?.startMs,
             introEndMs = outcome.intro?.endMs,
             outroOffsetMs = outcome.outro?.offsetMs,
             samples = outcome.samples,
@@ -826,7 +834,13 @@ class LibraryDb(
         // 进度文件里记一个**空的学习组**：三列都 `null`，但 `lu` 前进了 ——
         // 这才是「清除」这件事能在 LWW 里赢过旧结论、并同步出去的表达方式
         // （整组替换，见 `WorkSkipEntry.mergedWith`）。
-        progress?.recordLearnedSkip(key, introEndMs = null, outroOffsetMs = null, samples = 0)
+        progress?.recordLearnedSkip(
+            key,
+            introStartMs = null,
+            introEndMs = null,
+            outroOffsetMs = null,
+            samples = 0,
+        )
     }
 
     /**
@@ -1932,10 +1946,14 @@ class LibraryDb(
                 introStartMs = if (entry.hasManual) entry.introStartMs else have.introStartMs,
                 introEndMs = if (entry.hasManual) entry.introEndMs else have.introEndMs,
                 outroOffsetMs = if (entry.hasManual) entry.outroOffsetMs else have.outroOffsetMs,
-                // 学习出的片头起点恒为 `0`（片头总在开头），与 [saveLearnedSkip]
-                // 逐字同口径。
+                // 学习出的片头起点。旧条目（只有 `le`、没有 `li`）按 0 解释
+                // —— 那正是写入它们时的语义。
                 learnedIntroStartMs = if (entry.hasLearned) {
-                    if (entry.learnedIntroEndMs == null) null else 0L
+                    if (entry.learnedIntroEndMs == null) {
+                        null
+                    } else {
+                        entry.learnedIntroStartMs ?: 0L
+                    }
                 } else {
                     have.learnedIntroStartMs
                 },
@@ -2131,6 +2149,46 @@ class LibraryDb(
         val out = HashSet<String>(512)
         require().rawQuery("SELECT key FROM media_works", null).use { c ->
             while (c.moveToNext()) out.add(c.getString(0))
+        }
+        return out
+    }
+
+    /**
+     * 每个目录里**已有的剧集作品**（目录锚点的数据源）。
+     *
+     * 只收 `kind = 'episode'`、且不是别名行（`merged_into` 为空）的作品：
+     * 别名不当锚点，否则「A 并入 B、B 又并入 C」会成链。
+     *
+     * 同一目录下有同一个作品的多个文件只算一条（`GROUP BY`），调用方用
+     * [DirAnchors.anchorFor] 判断「恰好一部才锚」。
+     *
+     * ⛔ 分块查询：`IN (?,?,…)` 的参数个数有上限，一次传几百个目录会直接抛。
+     */
+    fun episodeAnchorsByDir(dirs: Collection<String>): Map<String, List<DirAnchor>> {
+        if (dirs.isEmpty()) return emptyMap()
+        val out = HashMap<String, MutableList<DirAnchor>>(dirs.size * 2)
+        val unique = dirs.toHashSet()
+        for (chunk in unique.chunked(400)) {
+            val marks = chunk.joinToString(",") { "?" }
+            require().rawQuery(
+                "SELECT i.dir_path, i.group_key, w.title " +
+                    "FROM media_items i " +
+                    "JOIN media_works w ON w.key = i.group_key " +
+                    "WHERE i.kind = 'episode' " +
+                    "AND w.kind = 'episode' " +
+                    "AND (w.merged_into IS NULL OR w.merged_into = '') " +
+                    "AND i.dir_path IN ($marks) " +
+                    "GROUP BY i.dir_path, i.group_key",
+                chunk.toTypedArray(),
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val dir = c.getString(0) ?: continue
+                    val key = c.getString(1) ?: continue
+                    val title = c.getString(2) ?: ""
+                    val list = out.getOrPut(dir) { ArrayList(2) }
+                    if (list.none { it.groupKey == key }) list.add(DirAnchor(key, title))
+                }
+            }
         }
         return out
     }

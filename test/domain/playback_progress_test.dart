@@ -96,6 +96,51 @@ void main() {
     });
   });
 
+  group('WorkSkipEntry —— 学习出的片头起点', () {
+    test('JSON 往返保留起点（`li`）', () {
+      const entry = WorkSkipEntry(
+        learnedIntroStartMs: 160000,
+        learnedIntroEndMs: 180000,
+        learnedSamples: 3,
+        learnedUpdatedAtSec: 1796000000,
+      );
+
+      final json = entry.toJson();
+      expect(json['li'], 160000, reason: '少了这个键，另一台设备会把起点恢复成 0');
+      final back = WorkSkipEntry.fromJson(json)!;
+      expect(back.learnedIntroStartMs, 160000);
+      expect(back.learnedIntroEndMs, 180000);
+    });
+
+    test('旧条目（只有 `le`、没有 `li`）保持 null，由写库侧按 0 兜底', () {
+      final back = WorkSkipEntry.fromJson(<String, Object?>{
+        'le': 92000,
+        'lu': 1796000000,
+      })!;
+      expect(back.learnedIntroStartMs, isNull);
+      expect(back.learnedIntroEndMs, 92000);
+    });
+
+    test('合并时起点跟着学习组一起走（组内整体 LWW）', () {
+      const older = WorkSkipEntry(
+        learnedIntroStartMs: 0,
+        learnedIntroEndMs: 92000,
+        learnedSamples: 3,
+        learnedUpdatedAtSec: 100,
+      );
+      const newer = WorkSkipEntry(
+        learnedIntroStartMs: 160000,
+        learnedIntroEndMs: 180000,
+        learnedSamples: 3,
+        learnedUpdatedAtSec: 200,
+      );
+
+      final win = older.mergedWith(newer);
+      expect(win.learnedIntroStartMs, 160000);
+      expect(win.learnedIntroEndMs, 180000);
+    });
+  });
+
   group('ProgressBook', () {
     test('两台机器各看一集 → 合并之后**两条都在**（不是整份覆盖）', () {
       final local = ProgressBook({

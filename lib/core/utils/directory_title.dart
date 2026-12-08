@@ -116,6 +116,35 @@ abstract final class DirectoryTitle {
     RegExp(r'^第[\s]*[一二三四五六七八九十\d]{1,3}[\s]*季$'),
     // `S02` / `Season 1` / `season2` / `S 3`
     RegExp(r'^s(eason)?[\s._\-]*\d{1,2}$'),
+    // 带画质 / 版本说明的季目录：`Season 1（DoVi)` / `Season 1 HDR.Vivid.60fps`
+    // / `第1季 4K` / `S01 1080P`。
+    //
+    // ## ⛔ 为什么这条必须有（2026-12-08 现场）
+    //
+    // `/来自：分享/古·乐·风·华·录 (2026)/Season 1（DoVi)/` 与
+    // `…/Season 1（HDR.Vivid.60fps）/` —— 上一版只认「整段就是 S01 / Season 1」
+    // 的**裸季号**，带任何后缀都会退回成作品名，于是库里凭空长出两部作品
+    // 《Season 1 DoVi》《Season 1 HDR Vivid 60fps》。它们本应只是同一部剧的
+    // 两个版本目录，用户在列表里看到的是两个「Season 1」格子。
+    //
+    // 判据刻意写死「季号打头 + 其后允许的是一组画质 / 版本**known 词**」，
+    // 而不是「季号打头就都算」：`/S01 师父领进门/` 这种把剧名接在季号后面的
+    // 目录仍然是一个名字（极罕见，但「误把作品名当容器」比反之更糟 ——
+    // 认错容器会让作品被归到上一级目录）。
+    //
+    // 判据是「季号之后只剩**画质 / 帧率类词**」，而不是写死某几个组合：
+    // `Season 1（HDR.Vivid.60fps）` 里 `HDR`、`Vivid`、`60` 各是一段。所以
+    // 尾巴允许重复，每一段只认画质词与裸数字。任何别的字样
+    // （`S01 师父领进门` 的「师父领进门」）都会让整条匹配失败 —— 那个目录
+    // 仍然是一个名字。
+    //
+    // ⚠️ 分隔符必须允许出现在**每一段 token 之前**：`season 1  dv` 这种
+    //    多一个空格的写法，如果只在 token 后面放分隔符，就会匹配失败。
+    RegExp(
+      r'^(s(eason)?[\s._\-]*\d{1,2}|第[\s]*[一二三四五六七八九十\d]{1,3}[\s]*季)'
+      r'([\s._\-（()【】\[\]）]*(dovi|dv|hdr|vivid|sdr|uhd|bluray|bd|web|4k|8k|2160p|1080p|720p|h265|h264|hevc|avc|\d{2,3}(fps)?))*'
+      r'[\s._\-（()【】\[\]）]*$',
+    ),
     // 纯编号（`day02/1/` 这种里层目录）
     RegExp(r'^\d+$'),
     // 日期：`2026-10-02` / `2026.10.2`
@@ -124,6 +153,54 @@ abstract final class DirectoryTitle {
     RegExp(r'^\d{3,4}[pi]$'),
     RegExp(r'^[248]k$'),
   ];
+
+  /// 季目录里声明的季号：`Season 1（DoVi)` → 1、`S02` → 2、`第三季` → 3。
+  ///
+  /// 只认**打头**的季标记（与 [_containerPatterns] 里那几条同口径），
+  /// 所以 `指环王：力量之戒 S1(2022) 1080P` 这种「剧名 + 季标记」的目录
+  /// 返回 `null` —— 它是作品名，不是季目录。
+  ///
+  /// ## 调用方
+  ///
+  /// 详情页的「版」选择器靠它判断两个分支是不是**同一季的两套压制**：
+  /// 两个都返回 1 ⇒ 是版本；1 与 2 ⇒ 是不同季，交给季选择器分层。
+  static final RegExp _seasonPrefix = RegExp(
+    r'^(?:s(?:eason)?[\s._\-]*(\d{1,2})|第[\s]*([一二三四五六七八九十\d]{1,3})[\s]*季)',
+    caseSensitive: false,
+  );
+
+  static int? seasonOf(String segment) {
+    final m = _seasonPrefix.firstMatch(segment.trim());
+    if (m == null) return null;
+    final digits = m.group(1);
+    if (digits != null) return int.tryParse(digits);
+    return _chineseToInt(m.group(2)!);
+  }
+
+  static const Map<String, int> _cnDigits = {
+    '一': 1,
+    '二': 2,
+    '三': 3,
+    '四': 4,
+    '五': 5,
+    '六': 6,
+    '七': 7,
+    '八': 8,
+    '九': 9,
+  };
+
+  static int? _chineseToInt(String s) {
+    final direct = int.tryParse(s);
+    if (direct != null) return direct;
+    if (s == '十') return 10;
+    final idx = s.indexOf('十');
+    if (idx >= 0) {
+      final tens = idx == 0 ? 1 : _cnDigits[s[idx - 1]] ?? 0;
+      final ones = idx == s.length - 1 ? 0 : _cnDigits[s[idx + 1]] ?? 0;
+      return tens * 10 + ones;
+    }
+    return _cnDigits[s];
+  }
 
   /// 这一段目录名是不是「容器」（栏目 / 整理态 / 序号 / 介质名）。
   ///

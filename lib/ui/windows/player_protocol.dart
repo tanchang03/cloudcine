@@ -937,11 +937,11 @@ class PlayRequest {
       //    所以这里保持 `> 0`。
       outroOffsetMs:
           rawOutroOffset is int && rawOutroOffset > 0 ? rawOutroOffset : null,
-      // ⛔⛔ 学习出的片头起点**必须是 `>= 0`**：库里 `learned_intro_start_ms`
-      //     存的**就是字面量 0**（片头总在开头，见 `saveLearnedSkip`）。
-      //     按 `> 0` 归一成 `null` 的后果是 `learnedIntroRange` 恒为 `null`
-      //     ⇒ **独立窗口永远用不上学出来的片头**，而内置播放页（不走这条
-      //     通道）是好的 —— 用户只会觉得「窗口播放器有时候不跳片头」。
+      // ⛔⛔ 学习出的片头起点**必须是 `>= 0`**：`0` 是一个合法起点
+      //     （片头就在开头），冷开场之后的片头则是 160000 这样的正数。
+      //     按 `> 0` 归一成 `null` 的后果是「起点为 0 的作品」`learnedIntroRange`
+      //     恒为 `null` ⇒ **独立窗口永远用不上学出来的片头**，而内置播放页
+      //     （不走这条通道）是好的 —— 用户只会觉得「窗口播放器有时候不跳片头」。
       learnedIntroStartMs: rawLearnedIntroStart is int &&
               rawLearnedIntroStart >= 0
           ? rawLearnedIntroStart
@@ -1367,6 +1367,7 @@ class SkipAnchorReport {
     required this.kind,
     required this.anchorMs,
     required this.durationMs,
+    this.fromMs,
   });
 
   /// 本地索引库里这一项的 id。主窗口据此查 `groupKey`。
@@ -1381,8 +1382,14 @@ class SkipAnchorReport {
   /// 静默错位 —— 而错位的表现是「片尾样本被当成片头」，最难查的那种。
   final String kind;
 
-  /// 落点（毫秒）。片头 = 从开头跳到的位置；片尾 = 「不想再看」的位置。
+  /// 落点（毫秒）。片头 = 跳到的位置（终点）；片尾 = 「不想再看」的位置。
   final int anchorMs;
+
+  /// 这次跳转的**起点**（毫秒）。片头样本才有；片尾 / 旧版回报为 `null`。
+  ///
+  /// ⛔ 不传它的话，主窗口只能把片头学成 `[0, anchor]` —— 冷开场之后的
+  ///    片头（例如 2:40–3:00）会被自动跳成 0→3:00，连带丢掉正片。
+  final int? fromMs;
 
   /// 这次播放的总时长（毫秒）。片尾聚合要用它算距末尾的偏移。
   final int durationMs;
@@ -1393,6 +1400,7 @@ class SkipAnchorReport {
         'itemId': itemId,
         'kind': kind,
         'anchorMs': anchorMs,
+        'fromMs': fromMs,
         'durationMs': durationMs,
       };
 
@@ -1403,6 +1411,7 @@ class SkipAnchorReport {
     final kind = raw['kind'];
     final anchor = raw['anchorMs'];
     final duration = raw['durationMs'];
+    final from = raw['fromMs'];
     if (itemId is! String || itemId.isEmpty) return null;
     if (kind is! String || kind.isEmpty) return null;
     if (anchor is! int || anchor <= 0) return null;
@@ -1411,6 +1420,7 @@ class SkipAnchorReport {
       itemId: itemId,
       kind: kind,
       anchorMs: anchor,
+      fromMs: from is int && from >= 0 ? from : null,
       durationMs: duration,
     );
   }
@@ -1422,13 +1432,15 @@ class SkipAnchorReport {
           other.itemId == itemId &&
           other.kind == kind &&
           other.anchorMs == anchorMs &&
+          other.fromMs == fromMs &&
           other.durationMs == durationMs;
 
   @override
-  int get hashCode => Object.hash(itemId, kind, anchorMs, durationMs);
+  int get hashCode => Object.hash(itemId, kind, anchorMs, fromMs, durationMs);
 
   @override
   String toString() => 'SkipAnchorReport($itemId, $kind, '
+      '${fromMs == null ? '?' : (fromMs! / 1000).round()}s→'
       '${(anchorMs / 1000).round()}s/${(durationMs / 1000).round()}s)';
 }
 

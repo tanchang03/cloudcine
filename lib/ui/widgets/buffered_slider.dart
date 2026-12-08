@@ -8,6 +8,10 @@ import '../theme/app_theme.dart';
 /// 反过来或拉不开差距的话，用户没法一眼看出「能拖到哪儿不至于卡」。
 const Color kBufferedTrackColor = Color(0x66FFFFFF);
 
+/// 片头区间带的默认颜色：暖橙、半透明 —— 它是一条**提示**，不该抢走
+/// 「已播」强调色的注意力。
+const Color kIntroRangeColor = Color(0xB3FFB74D);
+
 /// 带**缓冲层**的进度条。
 ///
 /// 两层（已播 / 底）是 Flutter 的 `Slider` 本来就有的，多画出来的是中间那层
@@ -37,6 +41,9 @@ class BufferedSlider extends StatelessWidget {
     this.trackHeight = 3,
     this.thumbRadius = 6,
     this.overlayRadius = 12,
+    this.introStart,
+    this.introEnd,
+    this.introColor,
     this.activeColor,
     this.bufferedColor,
     this.inactiveColor,
@@ -60,6 +67,15 @@ class BufferedSlider extends StatelessWidget {
   final double thumbRadius;
   final double overlayRadius;
 
+  /// 片头区间的起点 / 终点（0..1）。`null` = 这一段没有可显示的片头标记。
+  ///
+  /// 两个都给了、且 [introEnd] > [introStart] 时，轨道上会画一条半透明的
+  /// 强调带。它的用途是让「自动学出来的片头到底在哪」**看得见** ——
+  /// 用户判断它准不准、要不要手改，第一步就是先看到它。
+  final double? introStart;
+  final double? introEnd;
+  final Color? introColor;
+
   final Color? activeColor;
   final Color? bufferedColor;
   final Color? inactiveColor;
@@ -82,6 +98,9 @@ class BufferedSlider extends StatelessWidget {
         buffered: buffered,
         color: bufferedColor ?? kBufferedTrackColor,
         radius: trackHeight / 2,
+        introStart: introStart,
+        introEnd: introEnd,
+        introColor: introColor ?? kIntroRangeColor,
       ),
     );
 
@@ -111,12 +130,20 @@ class BufferedTrackShape extends SliderTrackShape with BaseSliderTrackShape {
     required this.buffered,
     required this.color,
     required this.radius,
+    this.introStart,
+    this.introEnd,
+    this.introColor = kIntroRangeColor,
   });
 
   /// 缓冲进度（0..1）。`null` = 不画这一层。
   final double? buffered;
   final Color color;
   final double radius;
+
+  /// 片头区间（0..1）。两者都非空且终点大于起点时才画。
+  final double? introStart;
+  final double? introEnd;
+  final Color introColor;
 
   @override
   bool get isRounded => true;
@@ -209,6 +236,27 @@ class BufferedTrackShape extends SliderTrackShape with BaseSliderTrackShape {
       context.canvas.drawRRect(
         RRect.fromLTRBR(played.left, played.top, played.right, played.bottom, r),
         activePaint,
+      );
+    }
+
+    // 4) 片头区间：一条半透明强调带，**画在已播之后**。
+    //
+    //    画在已播之前的话，用户看到片头位置之后它就永远被「已播」盖住，
+    //    而「这条标记到底在哪、准不准」恰恰是他最需要判断的那一刻。
+    final a = introStart;
+    final b = introEnd;
+    if (a != null && b != null && b > a) {
+      final from = a.clamp(0.0, 1.0);
+      final to = b.clamp(0.0, 1.0);
+      final x0 = ltr
+          ? trackRect.left + trackRect.width * from
+          : trackRect.right - trackRect.width * to;
+      final x1 = ltr
+          ? trackRect.left + trackRect.width * to
+          : trackRect.right - trackRect.width * from;
+      context.canvas.drawRect(
+        Rect.fromLTRB(x0, trackRect.top - 1, x1, trackRect.bottom + 1),
+        Paint()..color = introColor,
       );
     }
   }

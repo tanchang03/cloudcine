@@ -255,6 +255,10 @@ class LibraryScanner(
             //    分好的组，而 Android 侧是移植版 —— 两边对同一个文件给出不同的
             //    `group_key` 完全可能。不复用的话，一次重扫会把整库拆成两份。
             val existing = db.groupKeysOf(buf.map { it.id })
+            // ⛔ 再给**新文件**找目录锚点：已有文件靠 id 复用键，新文件没有
+            //    id 可复用 —— 落在一个已属于某部剧的目录（含季目录自己）里
+            //    就该归那部剧，而不是按目录名另起一部。判据见 [DirAnchors]。
+            anchorNewEpisodes(buf, existing)
             for (raw in buf) {
                 val old = existing[raw.id]
                 val item = if (old != null && old != raw.groupKey) {
@@ -564,6 +568,9 @@ class LibraryScanner(
             // ⛔ 这一次查询顺手当「新增 / 已有」的判据 —— 同一个 id 在遍历里不会出现
             //    两次，所以不会重复计数。
             val oldKeys = db.groupKeysOf(buf.map { it.id })
+            // 新文件找目录锚点（同 [scan] 的 flush）：已有文件复用 id 上的键，
+            // 新文件则看它落在谁的目录里。
+            anchorNewEpisodes(buf, oldKeys)
             for (raw in buf) {
                 val old = oldKeys[raw.id]
                 if (old == null) added++ else existing++
@@ -698,16 +705,20 @@ class LibraryScanner(
         val known = db.groupKeysOf(listOf(item.id))
         val oldKey = known[item.id]
         val isNew = oldKey == null
+        // 新文件先找目录锚点（与 [discover] 的 flush 同一口径）。
+        val buf = arrayListOf(item)
+        anchorNewEpisodes(buf, known)
+        val anchored = buf[0]
         // 归组用**库里已有的** group_key（与 [discover] 的 flush 同一口径）。
-        val grouped = if (oldKey != null && oldKey != item.groupKey) {
-            item.copy(groupKey = oldKey)
+        val grouped = if (oldKey != null && oldKey != anchored.groupKey) {
+            anchored.copy(groupKey = oldKey)
         } else {
-            item
+            anchored
         }
 
         val seeds = LinkedHashMap<String, Seed>(1)
         accumulate(seeds, grouped)
-        db.applyScanItems(listOf(item))
+        db.applyScanItems(listOf(anchored))
 
         var works = 0
         try {
@@ -813,6 +824,64 @@ class LibraryScanner(
             //    见 [ScanItem.faceAnchorX]。代价只是按正中裁而不是按人物裁。
             faceAnchorX = null,
         )
+    }
+
+    /**
+     * 给**新入库的剧集**找目录锚点（原地改写 `buf` 里的 `groupKey` / `title`）。
+     *
+     * 已有文件不参与：它们的键由 `groupKeysOf` 按 id 复用，那是更强的证据。
+     * 这里只处理「库里没有这个 id」的剧集 —— 电影不碰，平铺目录的风险由
+     * 调用点 `kind == "episode"` 挡掉。
+     *
+     * [existing] 是本次 `groupKeysOf` 的结果，同时用来判断「是不是新文件」。
+     *
+     * ⛔ 同一批里**父目录先于子目录**出队（BFS），所以 `local` 用「已经处理过
+     *    的条目」建一份本批索引：父目录刚算出的作品键，子目录里的新集在同一批
+     *    里也能锚到。跨批的情况由库查询覆盖（上一批已经落库）。
+     */
+    private fun anchorNewEpisodes(
+        buf: MutableList<ScanItem>,
+        existing: Map<String, String>,
+    ) {
+        if (buf.none { it.kind == "episode" && it.id !in existing }) return
+
+        // 只查这些新剧集可能用到的目录（自己 + 全部祖先），别扫全库。
+        val dirs = HashSet<String>()
+        for (item in buf) {
+            if (item.kind != "episode" || item.id in existing) continue
+            var d = normalizeDirPath(item.dirPath)
+            while (true) {
+                dirs.add(d)
+                if (d == ROOT_PATH) break
+                d = parentDirPath(d)
+            }
+        }
+        val anchors = db.episodeAnchorsByDir(dirs)
+        val local = HashMap<String, MutableList<DirAnchor>>()
+
+        for (i in buf.indices) {
+            val raw = buf[i]
+            if (raw.kind == "episode" && raw.id !in existing) {
+                val hit = DirAnchors.anchorFor(raw.dirPath, anchors, local)
+                if (hit != null) {
+                    buf[i] = raw.copy(
+                        groupKey = hit.groupKey,
+                        title = hit.title.ifEmpty { raw.title },
+                    )
+                }
+            }
+            // 把这一条登记进本批索引：同目录后面的新集可以锚到它。
+            // ⛔ 只登记**新**条目：已有条目的键在库里（`anchors`），而这里
+            //    `buf` 上还是解析出来的原始键 —— 两处混在一起会被当成「两部
+            //    剧」而放弃锚定。
+            val cur = buf[i]
+            if (cur.kind == "episode" && cur.id !in existing) {
+                val list = local.getOrPut(normalizeDirPath(cur.dirPath)) { ArrayList(2) }
+                if (list.none { it.groupKey == cur.groupKey }) {
+                    list.add(DirAnchor(cur.groupKey, cur.title ?: ""))
+                }
+            }
+        }
     }
 
     /** 把 `path` 与目录名拼成完整路径。**一律带尾斜杠**（与 PC `drivePathJoin` 同口径）。 */

@@ -3407,6 +3407,7 @@ class _PlayerWindowAppState extends State<PlayerWindowApp> {
           //    枚举顺序，加一个值就会静默错位。
           kind: kind.name,
           anchorMs: anchor.anchor.inMilliseconds,
+          fromMs: anchor.from?.inMilliseconds,
           durationMs: anchor.duration.inMilliseconds,
         ).toJson(),
       );
@@ -5471,14 +5472,28 @@ class _PlayerWindowAppState extends State<PlayerWindowApp> {
               final played = positionSnapshot.data ?? Duration.zero;
               final current = _seekPreview ?? played;
 
+              // 片头区间在进度条上的位置。用户需要**看见**自动学出来的
+              // 2:40–3:00 长什么样，才谈得上判断它准不准、要不要手改。
+              final intro = _introSession.marker;
+              final introStart = hasDuration && intro != null
+                  ? (intro.start.inMilliseconds / maxMs).clamp(0.0, 1.0)
+                  : null;
+              final introEnd = hasDuration && intro != null
+                  ? (intro.end.inMilliseconds / maxMs).clamp(0.0, 1.0)
+                  : null;
+
               return Row(
                 children: [
                   _buildTimeLabel(current),
                   Expanded(
-                    child: BufferedSlider(
-                      value: hasDuration
-                          ? (current.inMilliseconds / maxMs).clamp(0.0, 1.0)
-                          : 0,
+                    child: _buildSeekBarSurface(
+                      total: total,
+                      child: BufferedSlider(
+                        introStart: introStart,
+                        introEnd: introEnd,
+                        value: hasDuration
+                            ? (current.inMilliseconds / maxMs).clamp(0.0, 1.0)
+                            : 0,
                       // 「已经缓存到这儿了」那一层。见 [_cacheEnd]：它是
                       // **绝对位置**（不是「前面还有多少秒」），换算规则在
                       // [PlayerBufferProgress]；时长未知时返回 null（不画）。
@@ -5506,6 +5521,7 @@ class _PlayerWindowAppState extends State<PlayerWindowApp> {
                           Duration(milliseconds: (v * maxMs).round()),
                         );
                       },
+                      ),
                     ),
                   ),
                   _buildTimeLabel(total),
@@ -5515,6 +5531,87 @@ class _PlayerWindowAppState extends State<PlayerWindowApp> {
           );
         },
     );
+  }
+
+  /// 给进度条加一层**右键菜单**：在进度条任意位置右键，直接在该位置标
+  /// 片头起点 / 终点。
+  ///
+  /// ## 为什么不是拖两个手柄
+  ///
+  /// 手柄更直观，但要同时处理命中区、TV 焦点、窄窗布局与三套输入（鼠标 /
+  /// 触摸 / 遥控器）。而用户真正嫌麻烦的那一步是「先把播放头拖到 2:40、
+  /// 再打开菜单、再点一次」—— 右键菜单把这一步压成「在 2:40 处右键」，
+  /// 不改播放头、不打断播放，且与现有 `_IntroAction` 落库路径完全复用。
+  ///
+  /// ⛔ 只挂在独立窗口（macOS / 桌面）。TV 没有右键，那边继续走 OSD 菜单。
+  Widget _buildSeekBarSurface({
+    required Duration total,
+    required Widget child,
+  }) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        return GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onSecondaryTapDown: total <= Duration.zero
+              ? null
+              : (details) {
+                  // Slider 的轨道左右各让出 overlayRadius（12）的命中区，
+                  // 按这个内边距折算比例，点 2:40 才会真的落在 2:40。
+                  const pad = 12.0;
+                  final usable = (width - pad * 2).clamp(1.0, double.infinity);
+                  final fraction =
+                      ((details.localPosition.dx - pad) / usable).clamp(0.0, 1.0);
+                  final at = Duration(
+                    milliseconds: (fraction * total.inMilliseconds).round(),
+                  );
+                  unawaited(
+                    _showSeekBarIntroMenu(context, details.globalPosition, at),
+                  );
+                },
+          child: child,
+        );
+      },
+    );
+  }
+
+  /// 进度条右键菜单：把点击处的时间标成片头起点 / 终点。
+  ///
+  /// ⛔ [anchorContext] 必须是 **`MaterialApp` 内部**的 context（这里由
+  ///    `LayoutBuilder.builder` 提供）。`PlayerWindowApp` 的 State.context 在
+  ///    `MaterialApp` **外面**，头上没有 Navigator —— 用它的后果是右键直接抛
+  ///    「No Navigator widget found」，菜单永远弹不出来。
+  Future<void> _showSeekBarIntroMenu(
+    BuildContext anchorContext,
+    Offset global,
+    Duration at,
+  ) async {
+    final request = _currentRequest;
+    if (request == null || request.itemId.isEmpty) return;
+    _cancelHide();
+
+    final navigator = Navigator.of(anchorContext, rootNavigator: true);
+    final anchor = Rect.fromCenter(center: global, width: 1, height: 1);
+    final marker = _introSession.marker;
+    final hasManual = _introSession.manual != null || _manualOutroOffset != null;
+
+    final action = await _pinnedMenu(
+      () => showAnchoredMenu<_IntroAction>(
+        navigator: navigator,
+        anchor: anchor,
+        builder: (context) => _SeekBarIntroPanel(
+          markerLabel: marker == null
+              ? null
+              : '${_fmtPosition(marker.start)}–${_fmtPosition(marker.end)}',
+          atLabel: _fmtPosition(at),
+          hasManual: hasManual,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    _pokeChrome();
+    if (action == null) return;
+    await _applyIntroAction(action, at.inMilliseconds);
   }
 
   Widget _buildTimeLabel(Duration d) {
@@ -6313,6 +6410,19 @@ class _IntroMenuPanel extends StatelessWidget {
       title: '片头 / 片尾',
       maxWidth: 280,
       children: [
+        // 快捷入口的**发现性**：右键菜单本身没有可见入口，不写这一句的话
+        // 用户永远只会用这里的「当前播放头」两步法。
+        ListTile(
+          dense: true,
+          visualDensity: VisualDensity.compact,
+          enabled: false,
+          leading: const Icon(Icons.tips_and_updates_outlined, size: 18),
+          title: const Text('小提示', style: TextStyle(fontSize: 13)),
+          subtitle: const Text(
+            '在进度条上右键，可直接把点中的位置标成片头起点 / 终点',
+            style: TextStyle(fontSize: 11),
+          ),
+        ),
         ListTile(
           dense: true,
           visualDensity: VisualDensity.compact,
@@ -6360,6 +6470,84 @@ class _IntroMenuPanel extends StatelessWidget {
           title: const Text('标记片尾起点', style: TextStyle(fontSize: 13)),
           subtitle: Text('当前 $positionLabel', style: const TextStyle(fontSize: 11)),
           onTap: () => Navigator.of(context).pop(_IntroAction.setOutro),
+        ),
+        ListTile(
+          dense: true,
+          visualDensity: VisualDensity.compact,
+          enabled: hasManual,
+          leading: const Icon(Icons.delete_outline_rounded, size: 18),
+          title: const Text('清除手动标记', style: TextStyle(fontSize: 13)),
+          onTap: hasManual
+              ? () => Navigator.of(context).pop(_IntroAction.clear)
+              : null,
+        ),
+      ],
+    );
+  }
+}
+
+/// 进度条右键菜单：把**点击处**的时间标成片头起点 / 终点。
+///
+/// 与 [_IntroMenuPanel] 的差别只有一点：这里的两个动作作用在「用户点中的
+/// 那个时间」上，而不是当前播放头。它解决的正是「先拖到 2:40、再打开菜单、
+/// 再点一次」那三步——压成右键两下。
+class _SeekBarIntroPanel extends StatelessWidget {
+  const _SeekBarIntroPanel({
+    required this.markerLabel,
+    required this.atLabel,
+    required this.hasManual,
+  });
+
+  /// 当前生效区间的文字（`02:40–03:00`）；没有标记时为 `null`。
+  final String? markerLabel;
+
+  /// 点击处的时间（`02:40`）。
+  final String atLabel;
+
+  final bool hasManual;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnchoredMenuPanel(
+      title: '片头标记',
+      maxWidth: 280,
+      children: [
+        ListTile(
+          dense: true,
+          visualDensity: VisualDensity.compact,
+          leading: const Icon(Icons.content_cut_rounded, size: 18),
+          title: const Text('当前片头', style: TextStyle(fontSize: 13)),
+          subtitle: Text(
+            markerLabel ?? '还没有（用下面两项标一次）',
+            style: const TextStyle(fontSize: 11),
+          ),
+          enabled: false,
+        ),
+        ListTile(
+          dense: true,
+          visualDensity: VisualDensity.compact,
+          leading: const Icon(Icons.flag_rounded, size: 18),
+          title: const Text('把这里设为片头起点', style: TextStyle(fontSize: 13)),
+          subtitle: Text('$atLabel · 对整部作品生效', style: const TextStyle(fontSize: 11)),
+          onTap: () => Navigator.of(context).pop(_IntroAction.setStart),
+        ),
+        ListTile(
+          dense: true,
+          visualDensity: VisualDensity.compact,
+          leading: const Icon(Icons.flag_outlined, size: 18),
+          title: const Text('把这里设为片头终点', style: TextStyle(fontSize: 13)),
+          subtitle: Text('$atLabel · 对整部作品生效', style: const TextStyle(fontSize: 11)),
+          onTap: () => Navigator.of(context).pop(_IntroAction.setEnd),
+        ),
+        ListTile(
+          dense: true,
+          visualDensity: VisualDensity.compact,
+          enabled: markerLabel != null,
+          leading: const Icon(Icons.fast_forward_rounded, size: 18),
+          title: const Text('跳到片头', style: TextStyle(fontSize: 13)),
+          onTap: markerLabel == null
+              ? null
+              : () => Navigator.of(context).pop(_IntroAction.jump),
         ),
         ListTile(
           dense: true,

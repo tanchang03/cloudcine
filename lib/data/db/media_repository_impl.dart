@@ -1096,6 +1096,7 @@ class DriftMediaRepository implements MediaRepository {
             _db.mediaWorks.introStartMs,
             _db.mediaWorks.introEndMs,
             _db.mediaWorks.outroOffsetMs,
+            _db.mediaWorks.learnedIntroStartMs,
             _db.mediaWorks.learnedIntroEndMs,
             _db.mediaWorks.learnedOutroOffsetMs,
             _db.mediaWorks.learnedSamples,
@@ -1122,6 +1123,7 @@ class DriftMediaRepository implements MediaRepository {
         //    但没有时间依据」，合并时必输给任何带时间戳的一组。详见
         //    `MediaRepository.skipMarkerSnapshot` 与 `WorkSkipEntry.fromJson`。
         manualUpdatedAtSec: 0,
+        learnedIntroStartMs: r.read(_db.mediaWorks.learnedIntroStartMs),
         learnedIntroEndMs: r.read(_db.mediaWorks.learnedIntroEndMs),
         learnedOutroOffsetMs: r.read(_db.mediaWorks.learnedOutroOffsetMs),
         // `learned_samples` 是 `NOT NULL DEFAULT 0` 的列，但 drift 在
@@ -1199,9 +1201,13 @@ class DriftMediaRepository implements MediaRepository {
           entry.hasManual ? entry.introStartMs : have[0],
           entry.hasManual ? entry.introEndMs : have[1],
           entry.hasManual ? entry.outroOffsetMs : have[2],
-          // 学习出的片头起点恒为 `0`（片头总在开头），与 `saveLearnedSkip`
-          // 逐字同口径。
-          entry.hasLearned ? (entry.learnedIntroEndMs == null ? null : 0) : have[3],
+          // 学习出的片头起点。旧条目（只有 `le`、没有 `li`）按 0 解释 ——
+          // 那正是写入它们时的语义（见 `WorkSkipEntry.learnedIntroStartMs`）。
+          entry.hasLearned
+              ? (entry.learnedIntroEndMs == null
+                  ? null
+                  : (entry.learnedIntroStartMs ?? 0))
+              : have[3],
           entry.hasLearned ? entry.learnedIntroEndMs : have[4],
           entry.hasLearned ? entry.learnedOutroOffsetMs : have[5],
           entry.hasLearned ? entry.learnedSamples : have[6],
@@ -1502,6 +1508,14 @@ class DriftMediaRepository implements MediaRepository {
             workKey: sample.workKey,
             kind: sample.kind.name,
             anchorMs: sample.anchor.inMilliseconds,
+            // 片头样本的跳转起点。片尾没有「起点」这个概念，写 NULL
+            // （与旧版片头样本的 NULL 语义互不干扰：片头读 `from_ms`，
+            // 片尾读 `offset_ms`）。
+            fromMs: Value(
+              sample.kind == SkipKind.intro
+                  ? sample.from?.inMilliseconds
+                  : null,
+            ),
             durationMs: sample.duration.inMilliseconds,
             // ⚠️ 只有片尾写 offset：片头样本的 offset 恒等于片长，
             //    是个没有信息量的数（而且片长各集不同，存了反而误导）。
@@ -1550,7 +1564,7 @@ class DriftMediaRepository implements MediaRepository {
         //    `MediaWork.withLearnedSkip`（那个是给内存实现用的）。
         //    这里逐列写死，「这次只学出片尾」才会真的把上一次学错的片头
         //    清掉 —— `copyWith` 的 `??` 把 `null` 当「不改」，清不掉。
-        learnedIntroStartMs: Value(outcome.intro == null ? null : 0),
+        learnedIntroStartMs: Value(outcome.intro?.start.inMilliseconds),
         learnedIntroEndMs: Value(outcome.intro?.end.inMilliseconds),
         learnedOutroOffsetMs: Value(outcome.outro?.offset.inMilliseconds),
         learnedSamples: Value(outcome.samples),
@@ -1583,6 +1597,7 @@ class DriftMediaRepository implements MediaRepository {
     // 与 Android 端 `LibraryDb.clearLearnedSkip` 逐字同一条（那边一直有）。
     _progress?.recordLearnedSkip(
       key,
+      introStartMs: null,
       introEndMs: null,
       outroOffsetMs: null,
       samples: 0,
@@ -1605,6 +1620,10 @@ class DriftMediaRepository implements MediaRepository {
       workKey: row.workKey,
       kind: kind,
       anchor: Duration(milliseconds: row.anchorMs),
+      // `NULL` = 旧样本（语义为从 0 开始）。只对片头有意义。
+      from: row.fromMs == null
+          ? null
+          : Duration(milliseconds: row.fromMs!),
       duration: Duration(milliseconds: row.durationMs),
       negative: row.negative,
       device: row.device,

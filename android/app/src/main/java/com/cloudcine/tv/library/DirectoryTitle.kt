@@ -43,6 +43,14 @@ object DirectoryTitle {
         Regex("^第[\\s]*\\d+[\\s]*(章|节|讲|课|期|篇|集|话)$"),
         Regex("^第[\\s]*[一二三四五六七八九十\\d]{1,3}[\\s]*季$"),
         Regex("^s(eason)?[\\s._\\-]*\\d{1,2}$"),
+        // 带画质 / 版本说明的季目录：`Season 1（DoVi)` / `Season 1 HDR.Vivid.60fps`
+        // / `第1季 4K` / `S01 1080P`。与 PC 端逐字同一条（见那边的长注释）：
+        // 少了它，同一部剧的两个版本目录会各自成为一部作品。
+        Regex(
+            "^(s(eason)?[\\s._\\-]*\\d{1,2}|第[\\s]*[一二三四五六七八九十\\d]{1,3}[\\s]*季)" +
+                "([\\s._\\-（()【】\\[\\]）]*(dovi|dv|hdr|vivid|sdr|uhd|bluray|bd|web|4k|8k|2160p|1080p|720p|h265|h264|hevc|avc|\\d{2,3}(fps)?))*" +
+                "[\\s._\\-（()【】\\[\\]）]*$",
+        ),
         Regex("^\\d+$"),
         Regex("^\\d{4}[-_.]\\d{1,2}[-_.]\\d{1,2}$"),
         Regex("^\\d{3,4}[pi]$"),
@@ -61,6 +69,47 @@ object DirectoryTitle {
         if (CONTAINER_WORDS.contains(n)) return true
         for (pre in CONTAINER_PREFIXES) if (n.startsWith(pre)) return true
         return false
+    }
+
+    private val SEASON_PREFIX =
+        Regex("^(?:s(?:eason)?[\\s._\\-]*(\\d{1,2})|第[\\s]*([一二三四五六七八九十\\d]{1,3})[\\s]*季)", RegexOption.IGNORE_CASE)
+
+    /**
+     * 季目录里声明的季号：`Season 1（DoVi)` → 1、`S02` → 2、`第三季` → 3。
+     *
+     * 只认**打头**的季标记，所以 `指环王：力量之戒 S1(2022) 1080P` 返回 null
+     * —— 它是作品名，不是季目录。与 PC 端 `DirectoryTitle.seasonOf` 同口径。
+     */
+    fun seasonOf(segment: String): Int? {
+        val m = SEASON_PREFIX.find(segment.trim()) ?: return null
+        val digits = m.groupValues[1]
+        if (digits.isNotEmpty()) return digits.toIntOrNull()
+        return chineseToInt(m.groupValues[2])
+    }
+
+    private val CN_DIGITS = mapOf(
+        "一" to 1, "二" to 2, "三" to 3, "四" to 4, "五" to 5,
+        "六" to 6, "七" to 7, "八" to 8, "九" to 9,
+    )
+
+    private fun chineseToInt(s: String): Int? {
+        s.toIntOrNull()?.let { return it }
+        if (s == "十") return 10
+        val idx = s.indexOf('十')
+        if (idx >= 0) {
+            val tens = if (idx == 0) 1 else CN_DIGITS[s[idx - 1].toString()] ?: 0
+            val ones = if (idx == s.length - 1) 0 else CN_DIGITS[s[idx + 1].toString()] ?: 0
+            return tens * 10 + ones
+        }
+        return CN_DIGITS[s]
+    }
+
+    /** 路径的末级目录名（去尾斜杠）；没有目录段时返回空串。 */
+    fun dirNameOf(path: String): String {
+        val t = path.trimEnd('/')
+        if (t.isEmpty()) return ""
+        val idx = t.lastIndexOf('/')
+        return if (idx < 0) t else t.substring(idx + 1)
     }
 
     /** 从最内层往上找，第一个**不是容器**的目录名就是系列名。 */

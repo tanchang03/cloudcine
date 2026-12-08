@@ -1804,7 +1804,7 @@ class InMemoryMediaRepository implements MediaRepository {
     if (outcome.isEmpty) return;
     // 与 drift 实现同一口径：整体写入（含清掉没学出来的那一半）。
     _works[key] = work.withLearnedSkip(
-      introStartMs: outcome.intro == null ? null : 0,
+      introStartMs: outcome.intro?.start.inMilliseconds,
       introEndMs: outcome.intro?.end.inMilliseconds,
       outroOffsetMs: outcome.outro?.offset.inMilliseconds,
       samples: outcome.samples,
@@ -1831,6 +1831,7 @@ class InMemoryMediaRepository implements MediaRepository {
       workKey: sample.workKey,
       kind: sample.kind,
       anchor: sample.anchor,
+      from: sample.from,
       duration: sample.duration,
       negative: true,
       device: sample.device,

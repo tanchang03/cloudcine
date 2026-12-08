@@ -1,3 +1,4 @@
+import 'package:cloudcine/domain/services/intro_marker.dart';
 import 'package:cloudcine/domain/services/skip_learning.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -7,6 +8,7 @@ const _episode = Duration(minutes: 45);
 SkipSample _sample({
   required SkipKind kind,
   required Duration anchor,
+  Duration? from,
   Duration duration = _episode,
   bool negative = false,
   String itemId = 'q:1',
@@ -19,6 +21,7 @@ SkipSample _sample({
       workKey: workKey,
       kind: kind,
       anchor: anchor,
+      from: from,
       duration: duration,
       negative: negative,
       createdAt: at ?? DateTime(2026, 10, 11),
@@ -485,7 +488,14 @@ void main() {
       expect(p.intro.collected, 1);
       expect(p.intro.needed, SkipLearning.minSamples);
       expect(p.intro.remaining, 2);
-      expect(p.intro.suggestion, const Duration(seconds: 92));
+      expect(
+        p.intro.introSuggestion,
+        const IntroMarker(
+          start: Duration.zero,
+          end: Duration(seconds: 92),
+        ),
+      );
+      expect(p.intro.suggestion, isNull, reason: '片头的候选是区间，不是一个数');
       expect(p.hasSuggestion, isTrue);
     });
 
@@ -497,7 +507,10 @@ void main() {
 
       final p = SkipLearning.progress(samples);
 
-      expect(p.intro.suggestion, const Duration(seconds: 91));
+      expect(
+        p.intro.introSuggestion?.end,
+        const Duration(seconds: 91),
+      );
       expect(p.intro.remaining, 1);
       expect(p.intro.spread, const Duration(seconds: 1));
     });
@@ -513,7 +526,7 @@ void main() {
 
       expect(SkipLearning.learnIntro(samples), isNotNull);
       expect(p.intro.status, SkipLearnStatus.learned);
-      expect(p.intro.suggestion, isNull);
+      expect(p.intro.introSuggestion, isNull);
       expect(p.intro.remaining, 0);
     });
 
@@ -526,7 +539,7 @@ void main() {
       final p = SkipLearning.progress(samples);
 
       expect(p.intro.status, SkipLearnStatus.tooSpread);
-      expect(p.intro.suggestion, isNull);
+      expect(p.intro.introSuggestion, isNull);
       expect(p.hasSuggestion, isFalse);
     });
 
@@ -541,7 +554,7 @@ void main() {
       final p = SkipLearning.progress(samples);
 
       expect(p.intro.status, SkipLearnStatus.outOfWindow);
-      expect(p.intro.suggestion, isNull);
+      expect(p.intro.introSuggestion, isNull);
       expect(SkipLearning.learnIntro(samples), isNull);
     });
 
@@ -568,7 +581,7 @@ void main() {
 
       expect(p.intro.collected, 1);
       expect(p.intro.negative, 1);
-      expect(p.intro.suggestion, const Duration(seconds: 90));
+      expect(p.intro.introSuggestion?.end, const Duration(seconds: 90));
     });
 
     test('片头与片尾各自独立计数，互不拖累', () {
@@ -594,7 +607,7 @@ void main() {
       final p = SkipLearning.progress(samples);
 
       expect(p.intro.status, SkipLearnStatus.collecting);
-      expect(p.intro.suggestion, const Duration(seconds: 92));
+      expect(p.intro.introSuggestion?.end, const Duration(seconds: 92));
       expect(p.outro.status, SkipLearnStatus.learned);
       expect(p.outro.suggestion, isNull);
       expect(SkipLearning.learnOutro(samples), isNotNull);
@@ -648,6 +661,144 @@ void main() {
           reason: '进度与 learn() 必须共用同一份判定，不能各自漂移',
         );
       }
+    });
+  });
+
+  group('片头不再假设「从 0 开始」', () {
+    test('2:40→3:00 的拖动被收成一条带起点的片头样本', () {
+      final c = SkipAnchorCollector();
+      c.notePlayStart(Duration.zero);
+      final anchor = _seekAndWatch(
+        c,
+        from: const Duration(minutes: 2, seconds: 40),
+        to: const Duration(minutes: 3),
+      );
+
+      expect(anchor, isNotNull);
+      expect(SkipLearning.classify(anchor!), SkipKind.intro);
+      expect(anchor.from, const Duration(minutes: 2, seconds: 40));
+    });
+
+    test('学出来的是 [2:40, 3:00]，而不是 [0, 3:00]', () {
+      final samples = [
+        _sample(
+          kind: SkipKind.intro,
+          from: const Duration(minutes: 2, seconds: 40),
+          anchor: const Duration(minutes: 3),
+          itemId: 'q:1',
+        ),
+        _sample(
+          kind: SkipKind.intro,
+          from: const Duration(minutes: 2, seconds: 41),
+          anchor: const Duration(minutes: 3, seconds: 1),
+          itemId: 'q:2',
+        ),
+        _sample(
+          kind: SkipKind.intro,
+          from: const Duration(minutes: 2, seconds: 39),
+          anchor: const Duration(minutes: 2, seconds: 59),
+          itemId: 'q:3',
+        ),
+      ];
+
+      final learned = SkipLearning.learnIntro(samples);
+
+      expect(learned, isNotNull);
+      expect(learned!.start, const Duration(minutes: 2, seconds: 40));
+      expect(learned.end, const Duration(minutes: 3));
+      expect(
+        learned.start,
+        isNot(Duration.zero),
+        reason: '起点写死 0 的话，自动跳一次会把前面两分多钟正片一起丢掉。',
+      );
+    });
+
+    test('新样本优先：旧样本的 from=0 不会把起点往 0 拽', () {
+      final samples = [
+        // 旧版本留下的样本（没有起点）：语义是 0→45s。
+        _sample(
+          kind: SkipKind.intro,
+          anchor: const Duration(seconds: 45),
+          itemId: 'q:old',
+        ),
+        // 新版本采到的三条：2:40→3:00。
+        _sample(
+          kind: SkipKind.intro,
+          from: const Duration(minutes: 2, seconds: 40),
+          anchor: const Duration(minutes: 3),
+          itemId: 'q:1',
+        ),
+        _sample(
+          kind: SkipKind.intro,
+          from: const Duration(minutes: 2, seconds: 41),
+          anchor: const Duration(minutes: 3, seconds: 1),
+          itemId: 'q:2',
+        ),
+        _sample(
+          kind: SkipKind.intro,
+          from: const Duration(minutes: 2, seconds: 39),
+          anchor: const Duration(minutes: 2, seconds: 59),
+          itemId: 'q:3',
+        ),
+      ];
+
+      final learned = SkipLearning.learnIntro(samples);
+
+      expect(learned!.start, const Duration(minutes: 2, seconds: 40));
+    });
+
+    test('旧样本仍然按「0→终点」学（升级后不丢已有结论）', () {
+      final samples = [
+        _sample(kind: SkipKind.intro, anchor: const Duration(seconds: 90), itemId: 'q:1'),
+        _sample(kind: SkipKind.intro, anchor: const Duration(seconds: 92), itemId: 'q:2'),
+        _sample(kind: SkipKind.intro, anchor: const Duration(seconds: 91), itemId: 'q:3'),
+      ];
+
+      final learned = SkipLearning.learnIntro(samples);
+
+      expect(learned!.start, Duration.zero);
+      expect(learned.end, const Duration(seconds: 91));
+    });
+
+    test('只剩一条新样本时的候选也带着起点', () {
+      final samples = [
+        _sample(
+          kind: SkipKind.intro,
+          from: const Duration(minutes: 2, seconds: 40),
+          anchor: const Duration(minutes: 3),
+          itemId: 'q:1',
+        ),
+      ];
+
+      final p = SkipLearning.progress(samples);
+
+      expect(
+        p.intro.introSuggestion,
+        const IntroMarker(
+          start: Duration(minutes: 2, seconds: 40),
+          end: Duration(minutes: 3),
+        ),
+      );
+      expect(
+        p.outcomeFor(SkipKind.intro).intro!.start,
+        const Duration(minutes: 2, seconds: 40),
+      );
+    });
+
+    test('窗口外的跨度（中段拖拽）不被当成片头', () {
+      // 采集器本身只在片头 / 片尾窗口内产出锚点，这里直接喂 classify
+      // —— 验的是「起点 + 终点都必须在窗口里」这一条。
+      expect(
+        SkipLearning.classify(
+          const SkipAnchor(
+            from: Duration(minutes: 6),
+            anchor: Duration(minutes: 20),
+            duration: _episode,
+            playStart: Duration.zero,
+          ),
+        ),
+        isNull,
+      );
     });
   });
 

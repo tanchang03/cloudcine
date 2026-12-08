@@ -36,6 +36,7 @@ class PlaybackProgressTest {
         introEnd: Long? = null,
         outroOffset: Long? = null,
         manualAt: Long = 0,
+        learnedIntroStart: Long? = null,
         learnedIntroEnd: Long? = null,
         learnedOutroOffset: Long? = null,
         learnedSamples: Int = 0,
@@ -45,6 +46,7 @@ class PlaybackProgressTest {
         introEndMs = introEnd,
         outroOffsetMs = outroOffset,
         manualUpdatedAtSec = manualAt,
+        learnedIntroStartMs = learnedIntroStart,
         learnedIntroEndMs = learnedIntroEnd,
         learnedOutroOffsetMs = learnedOutroOffset,
         learnedSamples = learnedSamples,
@@ -360,6 +362,25 @@ class PlaybackProgressTest {
             mapOf("le" to 88_000L, "lu" to 7L),
             skip(learnedIntroEnd = 88_000, learnedSamples = 0, learnedAt = 7).toJson(),
         )
+    }
+
+    @Test
+    fun `学习出的片头起点随 JSON 往返（li）`() {
+        val json = skip(
+            learnedIntroStart = 160_000,
+            learnedIntroEnd = 180_000,
+            learnedSamples = 3,
+            learnedAt = 7,
+        ).toJson()
+        assertEquals(160_000L, json["li"])
+
+        val back = WorkSkipEntry.fromJson(json)!!
+        assertEquals(160_000L, back.learnedIntroStartMs)
+        assertEquals(180_000L, back.learnedIntroEndMs)
+
+        // 旧条目（只有 `le`）保持 null，由写库侧按 0 兜底。
+        val legacy = WorkSkipEntry.fromJson(mapOf("le" to 92_000L, "lu" to 7L))!!
+        assertNull(legacy.learnedIntroStartMs)
     }
 
     @Test

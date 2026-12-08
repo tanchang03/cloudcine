@@ -254,6 +254,50 @@ void main() {
     });
   });
 
+  group('allowSelf：文件自己声明是剧集时，认「这个目录已经属于那部剧」', () {
+    // 2026-12-08 现场：`/电影/指环王…/S1(2022) 1080P/` 里的新集
+    // （`S01E05.mkv`）重扫时拿不到锚点 —— 目录自己就是锚点目录，旧规则
+    // 直接返回 null —— 于是按目录名重算归组键，又分叉出一部作品。
+    const seasonDir = '/电影/指环王：力量之戒 2季全 1080P/指环王：力量之戒 S1(2022) 1080P/';
+
+    test('allowSelf=false（默认）仍然不锚 —— 平铺目录的守卫不许丢', () {
+      final index = indexOf([
+        episode(key: '指环王力量之戒', title: '指环王：力量之戒', dirs: {seasonDir}),
+      ]);
+      expect(index.anchorFor(seasonDir), isNull);
+    });
+
+    test('allowSelf=true 且目录下恰好一部剧 → 锚到它', () {
+      final index = indexOf([
+        episode(key: '指环王力量之戒', title: '指环王：力量之戒', dirs: {seasonDir}),
+      ]);
+      expect(index.anchorFor(seasonDir, allowSelf: true)?.groupKey, '指环王力量之戒');
+    });
+
+    test('目录下有两部剧时 allowSelf 也不猜', () {
+      final index = indexOf([
+        episode(key: '甲', title: '甲剧', dirs: {seasonDir}),
+        episode(key: '乙', title: '乙剧', dirs: {seasonDir}),
+      ]);
+      expect(index.anchorFor(seasonDir, allowSelf: true), isNull);
+    });
+
+    test('平铺目录里的**电影**不会被吸进去（parser 只在剧集时传 allowSelf）', () {
+      // 判据在 parser：`奥德赛.2026.2160p.mkv` 解析成 movie，不会传 allowSelf。
+      final index = indexOf([
+        episode(key: '兰丨香r故', title: '兰香如故', dirs: {'/来自：分享/我的资源/'}),
+      ]);
+      const parser = MediaFilenameParser();
+      final parsed = parser.parse(
+        '奥德赛.2026.2160p.mkv',
+        dirPath: '/来自：分享/我的资源/',
+        anchors: index,
+      );
+      expect(parsed.groupKey, isNot('兰丨香r故'));
+      expect(parsed.kind, MediaKind.movie);
+    });
+  });
+
   group('名字归一化口径（与 WorkMergeSuggester 共用一份）', () {
     test('小写、只留字母数字与汉字', () {
       // ⚠️ `丨`（U+4E28）落在 `\u4e00-\u9fff` 区间里，**会被保留** ——

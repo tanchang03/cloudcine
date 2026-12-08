@@ -8,6 +8,7 @@ import 'package:cloudcine/domain/entities/drive_provider.dart';
 import 'package:cloudcine/domain/entities/media_work.dart';
 import 'package:cloudcine/domain/services/playback_progress.dart';
 import 'package:cloudcine/domain/services/skip_learning.dart';
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -72,6 +73,7 @@ void main() {
         key,
         SkipLearningOutcome(
           intro: LearnedIntro(
+            start: Duration.zero,
             end: const Duration(seconds: 88),
             samples: 4,
             spread: const Duration(seconds: 2),
@@ -149,6 +151,78 @@ void main() {
       reason: '「清除」在 LWW 里赢过旧值靠的就是这个前进的时间戳',
     );
     expect(after.hasLearned, isTrue, reason: '清除手标不该动学习那一组');
+  });
+
+  test('学习出的片头起点（2:40）落库、播种、回填都不丢', () async {
+    await repo.upsertWorks([work()]);
+    const start = Duration(minutes: 2, seconds: 40);
+    const end = Duration(minutes: 3);
+
+    await repo.saveLearnedSkip(
+      key,
+      const SkipLearningOutcome(
+        intro: LearnedIntro(
+          start: start,
+          end: end,
+          samples: 3,
+          spread: Duration(seconds: 1),
+        ),
+      ),
+      now: learnedAt,
+    );
+
+    final row = await repo.workByKey(key);
+    expect(row!.learnedIntroStartMs, start.inMilliseconds);
+    expect(row.learnedIntroEndMs, end.inMilliseconds);
+
+    // 播种：起点必须进进度文件（`li`）。少了它，另一台设备 / 清库重扫之后
+    // 会把 `[2:40, 3:00]` 恢复成 `[0, 3:00]`。
+    final book = await repo.skipMarkerSnapshot();
+    final seeded = book.skipFor(key)!;
+    expect(seeded.learnedIntroStartMs, start.inMilliseconds);
+    expect(seeded.learnedIntroEndMs, end.inMilliseconds);
+  });
+
+  test('回填：进度文件里的起点写回 media_works；旧条目按 0 兜底', () async {
+    await repo.upsertWorks([work()]);
+
+    const start = Duration(minutes: 2, seconds: 40);
+    const end = Duration(minutes: 3);
+    final book = ProgressBook()
+      ..putSkip(
+        key,
+        WorkSkipEntry(
+          learnedIntroStartMs: start.inMilliseconds,
+          learnedIntroEndMs: end.inMilliseconds,
+          learnedSamples: 3,
+          learnedUpdatedAtSec: learnedAt.millisecondsSinceEpoch ~/ 1000,
+        ),
+      );
+    await repo.applySkipMarkerSnapshot(book);
+    var row = await repo.workByKey(key);
+    expect(row!.learnedIntroStartMs, start.inMilliseconds);
+    expect(row.learnedIntroEndMs, end.inMilliseconds);
+
+    // 旧条目：只有终点、没有起点 → 按 0 解释（写入它们时的语义）。
+    await (db.update(db.mediaWorks)..where((t) => t.key.equals(key))).write(
+      const MediaWorksCompanion(
+        learnedIntroStartMs: Value(null),
+        learnedIntroEndMs: Value(null),
+      ),
+    );
+    final legacy = ProgressBook()
+      ..putSkip(
+        key,
+        WorkSkipEntry(
+          learnedIntroEndMs: 92_000,
+          learnedSamples: 3,
+          learnedUpdatedAtSec: learnedAt.millisecondsSinceEpoch ~/ 1000 + 1,
+        ),
+      );
+    await repo.applySkipMarkerSnapshot(legacy);
+    row = await repo.workByKey(key);
+    expect(row!.learnedIntroStartMs, 0);
+    expect(row.learnedIntroEndMs, 92_000);
   });
 
   test('⚠️ 已知缺口：作品**只有**学习结论时，清除会被下一次同步带回来', () async {

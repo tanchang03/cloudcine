@@ -238,6 +238,7 @@ class ProgressStore {
       introEndMs: _positive(introEndMs),
       outroOffsetMs: _positive(outroOffsetMs),
       manualUpdatedAtSec: _nextUpdated(prev?.manualUpdatedAtSec, at),
+      learnedIntroStartMs: prev?.learnedIntroStartMs,
       learnedIntroEndMs: prev?.learnedIntroEndMs,
       learnedOutroOffsetMs: prev?.learnedOutroOffsetMs,
       learnedSamples: prev?.learnedSamples ?? 0,
@@ -257,6 +258,7 @@ class ProgressStore {
   /// @return 是否真的改了东西。
   bool recordLearnedSkip(
     String workKey, {
+    required int? introStartMs,
     required int? introEndMs,
     required int? outroOffsetMs,
     required int samples,
@@ -269,6 +271,9 @@ class ProgressStore {
       introEndMs: prev?.introEndMs,
       outroOffsetMs: prev?.outroOffsetMs,
       manualUpdatedAtSec: prev?.manualUpdatedAtSec ?? 0,
+      // ⛔ 起点**不做 `_positive` 归一化**：0 是合法起点（片头就在开头）。
+      //    终点 / 片尾偏移才用「非正数当没有」。
+      learnedIntroStartMs: introEndMs == null ? null : (introStartMs ?? 0),
       learnedIntroEndMs: _positive(introEndMs),
       learnedOutroOffsetMs: _positive(outroOffsetMs),
       learnedSamples: samples < 0 ? 0 : samples,

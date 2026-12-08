@@ -192,9 +192,18 @@ object MediaNameParser {
                 kind = "episode"
                 // 季集号来自**单个文件**，归组后它不再代表「这部剧的第几集」，
                 // 而且 `E6` 这类故障代码正是从这里混进来的。
-                season = null
-                episode = null
-                episodeEnd = null
+                //
+                // ⚠️ 例外：文件自己声明了**季号**（`S01E05`）时保留季集号 ——
+                //    那不是猜出来的编号，而是发布组的强约定；抹掉它会让整部剧
+                //    掉进「未标季」一格。与 PC 端 `filename_parser.dart` 同口径。
+                if (season == null) {
+                    episode = null
+                    episodeEnd = null
+                }
+                // 季号也可以只写在目录上：`/剧/第三季/01.mp4`。
+                if (season == null) {
+                    season = DirectoryTitle.seasonOf(DirectoryTitle.dirNameOf(dirPath))
+                }
             }
         }
 

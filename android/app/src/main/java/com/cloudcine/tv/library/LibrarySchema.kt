@@ -334,8 +334,14 @@ object LibrarySchema {
             // `SkipKind.name`：`intro` / `outro`。存名字不存序号 ——
             // 加一种类型时序号会整体错位，旧数据会静默变成另一种类型。
             text("kind", notNull = true),
-            // 落点（毫秒）。片头 = 从开头跳到的位置；片尾 = 「不想再看」的位置。
+            // 落点（毫秒）。片头 = 跳到的位置（终点）；片尾 = 「不想再看」的位置。
             int("anchor_ms", notNull = true),
+            // 这次跳转的起点（毫秒）。片头样本专用，片尾 / 旧样本为 NULL。
+            //
+            // ⛔ 这一列**没有升 VERSION**（仍是 19）：旧端读到 NULL 时行为与
+            //    升级前完全一致，而升版本会让还没升级的电视拒绝 PC 导出的
+            //    更新版本备份。两端都靠「每次打开补缺列」自愈。
+            int("from_ms"),
             // 这次播放的总时长（毫秒）。片尾聚合靠它换算偏移。
             int("duration_ms", notNull = true),
             // `durationMs - anchorMs`，**只有片尾样本有值**。

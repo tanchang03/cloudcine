@@ -1317,23 +1317,25 @@ class _FolderRow extends ConsumerWidget {
                 ModifiedTimeColumn(modifiedAt: dir.modifiedAt),
                 if (!selecting) ...[
                   const SizedBox(width: 4),
-                  // 「只发现这一个目录」——不递归。用户点它往往是因为
-                  // 「子目录太多，我只想要这一层」。
+                  // 「发现这个目录（含子目录）」——**默认递归**。
                   //
-                  // 这句话**只**存在于 tooltip 里，而 tooltip 要 hover ——
-                  // 电视上没有 hover，所以 TV 上补一个「只这一层」标签：
-                  // 没有它，这个 ⤒ 图标在电视上就是一个猜不出用途的符号。
+                  // ⛔ 这里曾经是「只这一层」（`recursive: false`），而它是
+                  //    用户点得最多的那个按钮：2026-12-08 现场，用户点
+                  //    《古·乐·风·华·录》这一行的发现，什么都没找到 ——
+                  //    视频全在它下面的 `Season 1（…）` 子目录里。用户不会
+                  //    想到「这个按钮只扫一层」，只会得出「发现功能坏了」。
+                  //    非递归的入口仍然在顶部工具条的「仅本层」里。
                   TvIconLabel(
-                    label: '只这一层',
+                    label: '发现全部',
                     enabled: !(discovery.running || scanning),
                     child: Tooltip(
-                      message: '只发现「${dir.name}」这一层',
+                      message: '发现「${dir.name}」及其子目录里的全部视频',
                       child: IconButton(
                         onPressed: discovery.running || scanning
                             ? null
                             : () => ref
                                 .read(discoveryControllerProvider.notifier)
-                                .discoverDirectory(child, recursive: false),
+                                .discoverDirectory(child),
                         iconSize: 16,
                         visualDensity: VisualDensity.compact,
                         constraints: const BoxConstraints.tightFor(
@@ -1344,8 +1346,8 @@ class _FolderRow extends ConsumerWidget {
                       ),
                     ),
                   ),
-                  // 「把整个目录（含子目录）下下来」。与上面那个「只这一层」的
-                  // 发现按钮长得像，但一个是入库、一个是存盘 —— 所以两个都用
+                  // 「把整个目录（含子目录）下下来」。与上面那个发现按钮
+                  // 长得像，但一个是入库、一个是存盘 —— 所以两个都用
                   // TV 标签写明，否则在电视上就是两个猜不出区别的图标。
                   TvIconLabel(
                     label: '下载全部',

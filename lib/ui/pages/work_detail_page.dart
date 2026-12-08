@@ -168,11 +168,36 @@ class _DetailBodyState extends ConsumerState<_DetailBody> {
   String? _seasonKey;
   String? _partKey;
 
+  /// 用户手选的「版」（分支目录路径）。`null` = 还没选过，跟着续播那一集走。
+  String? _branchKey;
+
   @override
   Widget build(BuildContext context) {
     final detail = widget.detail;
     final work = detail.work;
-    final levels = WorkLevels.of(detail.items);
+
+    // ---- 「版」这一层：同一季的两套压制必须能分开看 ----
+    //
+    // 只有「两条以上分支、且其中两条是同一季」时才画（见
+    // `WorkBranchIndex.hasVersionConflict`）。普通的「第一季 / 第二季」
+    // 由季选择器分层，画出来只是噪音 —— 版式与改造前完全一致。
+    final branchGroups = detail.hasVersionConflict && detail.branches.length >= 2
+        ? [
+            for (final b in detail.branches)
+              WorkLevelGroup(key: b.key, label: b.title, items: b.items),
+          ]
+        : const <WorkLevelGroup>[];
+    final branchKey = branchGroups.isEmpty ? null : _resolveBranch(branchGroups);
+    final scoped = branchKey == null
+        ? detail.items
+        : branchGroups
+            .firstWhere(
+              (g) => g.key == branchKey,
+              orElse: () => branchGroups.first,
+            )
+            .items;
+
+    final levels = WorkLevels.of(scoped);
 
     final seasonKey = _resolveSeason(levels);
     final parts =
@@ -318,6 +343,23 @@ class _DetailBodyState extends ConsumerState<_DetailBody> {
             _MergedSourcesBanner(detail: detail),
           ],
           const SizedBox(height: 22),
+          // 「版」选择器：同一季的两套压制（DoVi / HDR）各自一格。
+          // 只在数据里真的有两个同季分支时才画 —— 见 `branchGroups`。
+          if (branchGroups.isNotEmpty) ...[
+            _LevelRow(
+              label: '版',
+              groups: branchGroups,
+              selectedKey: branchKey,
+              newCountOf: newCountOf,
+              onSelect: (k) => setState(() {
+                _branchKey = k;
+                // 换了版就把季 / 部重置 —— 上一版的键落在这一版里没有意义。
+                _seasonKey = null;
+                _partKey = null;
+              }),
+            ),
+            const SizedBox(height: 10),
+          ],
           // 季 / 部选择器。**只在数据里真的成层时才画** ——
           // 单集电影、单季剧的版式与改造前完全一致。
           if (levels.hasSeasonLevel) ...[
@@ -419,6 +461,25 @@ class _DetailBodyState extends ConsumerState<_DetailBody> {
         ],
       ),
     );
+  }
+
+  /// 当前该高亮哪一「版」。
+  ///
+  /// 优先级与季一致：**用户手选的**（只要它还在这一份数据里）→ 续播那一集
+  /// 所在的版 → 第一个。第二步保证「打开详情页默认高亮的那一版」与
+  /// 「点播放会播的那一集」不会各说各话。
+  String? _resolveBranch(List<WorkLevelGroup> groups) {
+    if (groups.isEmpty) return null;
+    final keys = groups.map((g) => g.key).toSet();
+    final kept = _branchKey;
+    if (kept != null && keys.contains(kept)) return kept;
+    final primary = widget.detail.primary;
+    if (primary != null) {
+      for (final g in groups) {
+        if (g.items.any((i) => i.id == primary.id)) return g.key;
+      }
+    }
+    return groups.first.key;
   }
 
   /// 当前该高亮哪一季。

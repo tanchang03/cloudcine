@@ -27,6 +27,7 @@ class SkipLearningTest {
     private fun sample(
         kind: SkipKind,
         anchorMs: Long,
+        fromMs: Long? = null,
         durationMs: Long = episode,
         negative: Boolean = false,
         itemId: String = "q:1",
@@ -37,6 +38,7 @@ class SkipLearningTest {
         workKey = workKey,
         kind = kind,
         anchorMs = anchorMs,
+        fromMs = fromMs,
         durationMs = durationMs,
         negative = negative,
         createdAtMs = 0L,
@@ -318,7 +320,12 @@ class SkipLearningTest {
         val samples = listOf(
             sample(SkipKind.OUTRO, episode - 40_000L, itemId = "q:1"),
             sample(SkipKind.OUTRO, episode - 42_000L, itemId = "q:2"),
-            sample(SkipKind.OUTRO, 60 * 60_000L - 41_000L, 60 * 60_000L, itemId = "q:3"),
+            sample(
+                SkipKind.OUTRO,
+                60 * 60_000L - 41_000L,
+                durationMs = 60 * 60_000L,
+                itemId = "q:3",
+            ),
         )
 
         val outro = SkipLearning.learnOutro(samples)
@@ -394,6 +401,77 @@ class SkipLearningTest {
     }
 
     // ------------------------------------------------------------------
+    // 片头不再假设「从 0 开始」
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `2 分 40 到 3 分的拖动被收成带起点的片头样本`() {
+        val c = SkipAnchorCollector()
+        c.notePlayStart(0L)
+
+        val anchor = seekAndWatch(c, 160_000L, 180_000L)
+
+        assertNotNull(anchor)
+        assertEquals(SkipKind.INTRO, SkipLearning.classify(anchor!!))
+        assertEquals(160_000L, anchor.fromMs)
+    }
+
+    @Test
+    fun `学出来的是 2 分 40 到 3 分，而不是 0 到 3 分`() {
+        val samples = listOf(
+            sample(SkipKind.INTRO, 180_000L, fromMs = 160_000L, itemId = "q:1"),
+            sample(SkipKind.INTRO, 181_000L, fromMs = 161_000L, itemId = "q:2"),
+            sample(SkipKind.INTRO, 179_000L, fromMs = 159_000L, itemId = "q:3"),
+        )
+
+        val learned = SkipLearning.learnIntro(samples)
+
+        assertNotNull(learned)
+        assertEquals(160_000L, learned!!.startMs)
+        assertEquals(180_000L, learned.endMs)
+        assertTrue("起点写死 0 会把前面两分多钟正片一起丢掉", learned.startMs != 0L)
+    }
+
+    @Test
+    fun `新样本优先，旧样本的 from=0 不把起点往 0 拽`() {
+        val samples = listOf(
+            sample(SkipKind.INTRO, 45_000L, itemId = "q:old"),
+            sample(SkipKind.INTRO, 180_000L, fromMs = 160_000L, itemId = "q:1"),
+            sample(SkipKind.INTRO, 181_000L, fromMs = 161_000L, itemId = "q:2"),
+            sample(SkipKind.INTRO, 179_000L, fromMs = 159_000L, itemId = "q:3"),
+        )
+
+        val learned = SkipLearning.learnIntro(samples)
+
+        assertEquals(160_000L, learned!!.startMs)
+    }
+
+    @Test
+    fun `旧样本仍然按 0 到终点学`() {
+        val samples = listOf(
+            sample(SkipKind.INTRO, 90_000L, itemId = "q:1"),
+            sample(SkipKind.INTRO, 92_000L, itemId = "q:2"),
+            sample(SkipKind.INTRO, 91_000L, itemId = "q:3"),
+        )
+
+        val learned = SkipLearning.learnIntro(samples)
+
+        assertEquals(0L, learned!!.startMs)
+        assertEquals(91_000L, learned.endMs)
+    }
+
+    @Test
+    fun `只剩一条新样本时的候选也带着起点`() {
+        val p = SkipLearning.progress(
+            listOf(sample(SkipKind.INTRO, 180_000L, fromMs = 160_000L)),
+        )
+
+        assertEquals(160_000L, p.intro.introSuggestion!!.startMs)
+        assertEquals(180_000L, p.intro.introSuggestion!!.endMs)
+        assertEquals(160_000L, p.outcomeFor(SkipKind.INTRO).intro!!.startMs)
+    }
+
+    // ------------------------------------------------------------------
     // 契约：与 PC 端必须同源
     // ------------------------------------------------------------------
 
@@ -408,7 +486,10 @@ class SkipLearningTest {
         assertEquals(15_000L, SkipLearning.STABLE_WATCH_MS)
         assertEquals(3_000L, SkipLearning.MIN_SEEK_DELTA_MS)
         assertEquals(15_000L, SkipLearning.INTRO_MIN_ANCHOR_MS)
-        assertEquals(180_000L, SkipLearning.INTRO_MAX_ANCHOR_MS)
+        assertEquals(900_000L, SkipLearning.INTRO_MAX_END_MS)
+        assertEquals(180_000L, SkipLearning.INTRO_LEGACY_MAX_END_MS)
+        assertEquals(5_000L, SkipLearning.INTRO_MIN_LENGTH_MS)
+        assertEquals(600_000L, SkipLearning.INTRO_MAX_LENGTH_MS)
         assertEquals(30_000L, SkipLearning.FROM_START_MAX_MS)
         assertEquals(10_000L, SkipLearning.OUTRO_MIN_OFFSET_MS)
         assertEquals(300_000L, SkipLearning.OUTRO_MAX_OFFSET_MS)
@@ -456,7 +537,9 @@ class SkipLearningTest {
         assertEquals(1, p.intro.collected)
         assertEquals(SkipLearning.MIN_SAMPLES, p.intro.needed)
         assertEquals(2, p.intro.remaining)
-        assertEquals(92_000L, p.intro.suggestionMs!!)
+        assertEquals(92_000L, p.intro.introSuggestion!!.endMs)
+        assertEquals(0L, p.intro.introSuggestion!!.startMs)
+        assertNull("片头的候选是区间，不是一个数", p.intro.suggestionMs)
         assertTrue(p.hasSuggestion)
     }
 
@@ -468,7 +551,7 @@ class SkipLearningTest {
         )
         val p = SkipLearning.progress(samples)
 
-        assertEquals(91_000L, p.intro.suggestionMs!!)
+        assertEquals(91_000L, p.intro.introSuggestion!!.endMs)
         assertEquals(1, p.intro.remaining)
         assertEquals(1_000L, p.intro.spreadMs)
     }
@@ -484,7 +567,7 @@ class SkipLearningTest {
 
         assertNotNull(SkipLearning.learnIntro(samples))
         assertEquals(SkipLearnStatus.LEARNED, p.intro.status)
-        assertNull(p.intro.suggestionMs)
+        assertNull(p.intro.introSuggestion)
         assertEquals(0, p.intro.remaining)
     }
 
@@ -497,7 +580,7 @@ class SkipLearningTest {
         val p = SkipLearning.progress(samples)
 
         assertEquals(SkipLearnStatus.TOO_SPREAD, p.intro.status)
-        assertNull(p.intro.suggestionMs)
+        assertNull(p.intro.introSuggestion)
         assertFalse(p.hasSuggestion)
     }
 
@@ -510,7 +593,7 @@ class SkipLearningTest {
         val p = SkipLearning.progress(samples)
 
         assertEquals(SkipLearnStatus.OUT_OF_WINDOW, p.intro.status)
-        assertNull(p.intro.suggestionMs)
+        assertNull(p.intro.introSuggestion)
         assertNull(SkipLearning.learnIntro(samples))
     }
 
@@ -533,7 +616,7 @@ class SkipLearningTest {
 
         assertEquals(1, p.intro.collected)
         assertEquals(1, p.intro.negative)
-        assertEquals(90_000L, p.intro.suggestionMs!!)
+        assertEquals(90_000L, p.intro.introSuggestion!!.endMs)
     }
 
     @Test
@@ -547,7 +630,7 @@ class SkipLearningTest {
         val p = SkipLearning.progress(samples)
 
         assertEquals(SkipLearnStatus.COLLECTING, p.intro.status)
-        assertEquals(92_000L, p.intro.suggestionMs!!)
+        assertEquals(92_000L, p.intro.introSuggestion!!.endMs)
         assertEquals(SkipLearnStatus.LEARNED, p.outro.status)
         assertNull(p.outro.suggestionMs)
         assertNotNull(SkipLearning.learnOutro(samples))

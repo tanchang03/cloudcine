@@ -460,6 +460,9 @@ final playerBridgeHostProvider = Provider<void>((ref) {
       final key = item.groupKey;
       final now = DateTime.now();
       final anchor = Duration(milliseconds: report.anchorMs);
+      final from = report.fromMs == null
+          ? null
+          : Duration(milliseconds: report.fromMs!);
       final duration = Duration(milliseconds: report.durationMs);
 
       // 主窗口这边**再判一次**窗口是否成立，不无条件相信播放窗口：
@@ -468,11 +471,12 @@ final playerBridgeHostProvider = Provider<void>((ref) {
       if (SkipLearning.classify(
             SkipAnchor(
               anchor: anchor,
+              from: from,
               duration: duration,
-              // 起播位置在跨引擎的回报里没有 —— 只有片头判据要用它，而片头
-              // 是**从 0 起播**才成立的。用 `Duration.zero` 表示「不知道」，
-              // 于是片头这一条在这里会被放行；真正的把关留给聚合
-              // （`learnIntro` 还要求 ≥3 条样本、MAD ≤ 8s、落点落在 15s~3min）。
+              // 起播位置在跨引擎的回报里没有 —— 只有片头判据要用它。用
+              // `Duration.zero` 表示「不知道」，于是这一条会被放行；真正的
+              // 把关留给聚合（`learnIntro` 要求 ≥3 条样本、起点 / 终点
+              // 各自 MAD ≤ 8s、且区间长度与位置合理）。
               playStart: Duration.zero,
             ),
           ) !=
@@ -488,6 +492,7 @@ final playerBridgeHostProvider = Provider<void>((ref) {
           workKey: key,
           kind: kind,
           anchor: anchor,
+          from: from,
           duration: duration,
           // 设备只用于排查，不参与聚合。独立窗口与主窗口是同一台机器。
           device: Platform.localHostname,
@@ -519,19 +524,26 @@ final playerBridgeHostProvider = Provider<void>((ref) {
 
         // 把候选回传给播放窗口，由那边弹一次「以后自动跳过？」的确认条。
         // 文案在这边生成，播放窗口不用为了一行字再引入 domain 层的依赖。
-        final clock = WorkSkipFormat.clock(kp.suggestion!.inMilliseconds);
+        //
+        // ⛔ 片头写的是**区间**（起点可以不是 0）。还按「00:00–终点」写的话，
+        //    用户刚看到的 2:40–3:00 会被显示成 0:00–3:00。
+        final intro = kp.introSuggestion;
+        final clock = WorkSkipFormat.clock(kp.suggestion?.inMilliseconds);
         final where = kind == SkipKind.intro
-            ? '片头 00:00–$clock'
+            ? '片头 ${WorkSkipFormat.clock(intro?.start.inMilliseconds)}–'
+                '${WorkSkipFormat.clock(intro?.end.inMilliseconds)}'
             : '片尾 距末尾 $clock';
         final sampled = '${kind.label} 已采样 ${kp.collected}/${kp.needed}';
         return <String, Object?>{
           'message': '已识别 $where（$sampled）· 以后自动跳过？',
           'workKey': key,
           'kind': kind.name,
+          'introStartMs':
+              kind == SkipKind.intro ? intro?.start.inMilliseconds : null,
           'introEndMs':
-              kind == SkipKind.intro ? kp.suggestion!.inMilliseconds : null,
+              kind == SkipKind.intro ? intro?.end.inMilliseconds : null,
           'outroOffsetMs':
-              kind == SkipKind.outro ? kp.suggestion!.inMilliseconds : null,
+              kind == SkipKind.outro ? kp.suggestion?.inMilliseconds : null,
           'samples': kp.collected,
           'spreadMs': kp.spread.inMilliseconds,
         };
@@ -555,13 +567,17 @@ final playerBridgeHostProvider = Provider<void>((ref) {
       final key = payload['workKey'] as String?;
       final kind = SkipKind.parse(payload['kind'] as String?);
       if (key == null || key.isEmpty || kind == null) return false;
+      final introStartMs = (payload['introStartMs'] as num?)?.toInt();
       final introEndMs = (payload['introEndMs'] as num?)?.toInt();
       final outroOffsetMs = (payload['outroOffsetMs'] as num?)?.toInt();
       final samples = (payload['samples'] as num?)?.toInt() ?? 0;
       final spreadMs = (payload['spreadMs'] as num?)?.toInt() ?? 0;
       final outcome = SkipLearningOutcome(
-        intro: kind == SkipKind.intro && introEndMs != null
+        intro: kind == SkipKind.intro &&
+                introStartMs != null &&
+                introEndMs != null
             ? LearnedIntro(
+                start: Duration(milliseconds: introStartMs),
                 end: Duration(milliseconds: introEndMs),
                 samples: samples,
                 spread: Duration(milliseconds: spreadMs),

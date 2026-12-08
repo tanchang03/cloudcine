@@ -137,10 +137,9 @@ class DirectoryAnchorIndex {
 
   /// 这个目录**上一级**该归哪部已有剧集；定不下来返回 `null`。
   ///
-  /// ## ⛔ 先看自己那一级，命中就直接放弃（闸 3）
+  /// ## 先看自己那一级
   ///
-  /// `dirPath` 本身就是一个锚点目录时**立刻返回 `null`**，而不是「跳过它
-  /// 继续往上找」。两件事都靠这一步：
+  /// `dirPath` 本身就是一个锚点目录时，默认**直接返回 `null`**：
   ///
   ///   - **`D == A` 不锚**：文件直接躺在剧集目录里时，那只是「目录里有文件」，
   ///     不是「用户把它放进了这部剧」—— 平铺目录（`/电影/`、
@@ -148,14 +147,28 @@ class DirectoryAnchorIndex {
   ///   - **不越级**：`/甲剧/混放/`（里面是乙剧和丙剧）里的文件不该因为
   ///     再往上是 `/甲剧/` 就归到甲剧头上。
   ///
+  /// ## 例外：[allowSelf]（只给「文件自己声明是剧集」用）
+  ///
+  /// `/电影/指环王…/S1(2022) 1080P/` 这类**季目录**本身就是锚点目录，
+  /// 而新文件（`S01E05.mkv`）落在里面时，最贴近的证据正是「这个目录已经
+  /// 属于那部剧」—— 再往上看只会更笼统。2026-12-08 现场：重扫时这些文件
+  /// 因为拿不到锚点、按目录名重算归组键，又分叉出一部作品。
+  ///
+  /// 所以调用方**确认这个文件自己就是剧集**（文件名带 `SxxExx` 等）时可以
+  /// 传 `allowSelf: true`：此时「自己那一级恰好只有一部剧」就是足够强的
+  /// 证据。平铺目录的风险由「文件是电影」挡掉 —— 电影走不到这里。
+  ///
   /// ## 再往上：最深的一级说了算
   ///
   /// 最深一级不唯一（同一个目录下有几部剧）就**不猜** —— 再往上看只会更笼统。
-  DirectoryAnchor? anchorFor(String dirPath) {
+  DirectoryAnchor? anchorFor(String dirPath, {bool allowSelf = false}) {
     if (_byDir.isEmpty) return null;
     final path = drivePathWithTrailingSlash(dirPath);
-    // 闸 3：自己就是锚点目录 → 不锚。
-    if (_byDir.containsKey(path)) return null;
+    final self = _byDir[path];
+    if (self != null && self.isNotEmpty) {
+      if (allowSelf && self.length == 1) return self.first;
+      return null;
+    }
     for (final candidate in _ancestorPaths(path).skip(1)) {
       final list = _byDir[candidate];
       if (list == null || list.isEmpty) continue;

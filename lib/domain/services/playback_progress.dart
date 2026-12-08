@@ -206,6 +206,7 @@ class WorkSkipEntry {
     this.introEndMs,
     this.outroOffsetMs,
     this.manualUpdatedAtSec = 0,
+    this.learnedIntroStartMs,
     this.learnedIntroEndMs,
     this.learnedOutroOffsetMs,
     this.learnedSamples = 0,
@@ -227,7 +228,16 @@ class WorkSkipEntry {
   /// 手标那一组最后一次被写入（Unix 秒）。`0` = 从没手标过。
   final int manualUpdatedAtSec;
 
-  /// 学习出的片头**终点**（毫秒）。起点恒为 `0`（片头总在开头），不单独存。
+  /// 学习出的片头**起点**（毫秒）。
+  ///
+  /// ⛔ 旧模型只存终点、起点恒为 0。真实片源里大量片头在冷开场之后
+  ///    （例如 2:40–3:00），只存终点会让 `[0, 3:00]` 跨设备同步过去。
+  ///
+  /// `null` 且 [learnedIntroEndMs] 非空 = 旧条目：按起点 0 解释
+  /// （与写入它时的行为一致）。
+  final int? learnedIntroStartMs;
+
+  /// 学习出的片头**终点**（毫秒）。
   final int? learnedIntroEndMs;
 
   /// 学习出的片尾偏移（毫秒，距末尾）。
@@ -266,6 +276,7 @@ class WorkSkipEntry {
       introEndMs: m.introEndMs,
       outroOffsetMs: m.outroOffsetMs,
       manualUpdatedAtSec: m.manualUpdatedAtSec,
+      learnedIntroStartMs: l.learnedIntroStartMs,
       learnedIntroEndMs: l.learnedIntroEndMs,
       learnedOutroOffsetMs: l.learnedOutroOffsetMs,
       learnedSamples: l.learnedSamples,
@@ -279,6 +290,7 @@ class WorkSkipEntry {
       introEndMs == other.introEndMs &&
       outroOffsetMs == other.outroOffsetMs &&
       manualUpdatedAtSec == other.manualUpdatedAtSec &&
+      learnedIntroStartMs == other.learnedIntroStartMs &&
       learnedIntroEndMs == other.learnedIntroEndMs &&
       learnedOutroOffsetMs == other.learnedOutroOffsetMs &&
       learnedSamples == other.learnedSamples &&
@@ -292,6 +304,10 @@ class WorkSkipEntry {
         if (introEndMs != null) 'ie': introEndMs,
         if (outroOffsetMs != null) 'oo': outroOffsetMs,
         if (manualUpdatedAtSec > 0) 'mu': manualUpdatedAtSec,
+        // `li` = 学习出的片头起点。与 `le`（终点）、`lo`（片尾偏移）一组。
+        // ⛔ 不能省：进度文件是学习结论的**真源**，省掉它会让另一台设备 /
+        //    清空索引库之后把起点恢复成 0。
+        if (learnedIntroStartMs != null) 'li': learnedIntroStartMs,
         if (learnedIntroEndMs != null) 'le': learnedIntroEndMs,
         if (learnedOutroOffsetMs != null) 'lo': learnedOutroOffsetMs,
         if (learnedSamples > 0) 'ls': learnedSamples,
@@ -320,6 +336,9 @@ class WorkSkipEntry {
       introEndMs: _asInt(raw['ie']),
       outroOffsetMs: _asInt(raw['oo']),
       manualUpdatedAtSec: _asInt(raw['mu']) ?? 0,
+      // 旧条目没有 `li`：保持 `null`，由写库那一侧按「起点 = 0」兜底
+      // （见 `learnedIntroStartMs` 的文档），不要在这里替它编一个 0 写回去。
+      learnedIntroStartMs: _asInt(raw['li']),
       learnedIntroEndMs: _asInt(raw['le']),
       learnedOutroOffsetMs: _asInt(raw['lo']),
       learnedSamples: _asInt(raw['ls']) ?? 0,
@@ -331,7 +350,7 @@ class WorkSkipEntry {
   @override
   String toString() =>
       'WorkSkipEntry(手标 $introStartMs→$introEndMs / 距末尾 $outroOffsetMs @$manualUpdatedAtSec, '
-      '学习 →$learnedIntroEndMs / 距末尾 $learnedOutroOffsetMs ($learnedSamples 样本) '
+      '学习 $learnedIntroStartMs→$learnedIntroEndMs / 距末尾 $learnedOutroOffsetMs ($learnedSamples 样本) '
       '@$learnedUpdatedAtSec)';
 
   static int? _asInt(Object? v) {

@@ -256,7 +256,8 @@ class LibrarySchemaTest {
         const val EXPECTED_SKIP_SAMPLES =
             "CREATE TABLE \"skip_samples\" (\"id\" TEXT NOT NULL, \"item_id\" TEXT NOT NULL, " +
                 "\"work_key\" TEXT NOT NULL, \"kind\" TEXT NOT NULL, \"anchor_ms\" INTEGER NOT " +
-                "NULL, \"duration_ms\" INTEGER NOT NULL, \"offset_ms\" INTEGER NULL, " +
+                "NULL, \"from_ms\" INTEGER NULL, \"duration_ms\" INTEGER NOT NULL, " +
+                "\"offset_ms\" INTEGER NULL, " +
                 "\"negative\" INTEGER NOT NULL DEFAULT 0 CHECK (\"negative\" IN (0, 1)), " +
                 "\"device\" TEXT NOT NULL DEFAULT '', \"created_at\" INTEGER NOT NULL, " +
                 "PRIMARY KEY (\"id\"))"

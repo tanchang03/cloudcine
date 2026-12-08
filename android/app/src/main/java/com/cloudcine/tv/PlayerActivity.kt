@@ -161,6 +161,9 @@ class PlayerActivity : Activity() {
     private data class SkipSuggestion(
         val workKey: String,
         val kind: SkipKind,
+        /** 片头起点；片尾候选为 `null`（片尾只关心「距末尾偏移」）。 */
+        val introStartMs: Long?,
+        /** 片头终点 / 片尾偏移。 */
         val suggestionMs: Long,
         val samples: Int,
         val needed: Int,
@@ -1704,6 +1707,7 @@ class PlayerActivity : Activity() {
                     workKey = key,
                     kind = kind,
                     anchorMs = anchor.anchorMs,
+                    fromMs = anchor.fromMs,
                     durationMs = anchor.durationMs,
                     device = device,
                     createdAtMs = nowMs,
@@ -1738,15 +1742,36 @@ class PlayerActivity : Activity() {
                 }
                 if (hasConclusion) {
                     null
+                } else if (kind == SkipKind.INTRO) {
+                    val marker = kp.introSuggestion
+                    if (marker == null) {
+                        null
+                    } else {
+                        SkipSuggestion(
+                            workKey = key,
+                            kind = kind,
+                            introStartMs = marker.startMs,
+                            suggestionMs = marker.endMs,
+                            samples = kp.collected,
+                            needed = kp.needed,
+                            spreadMs = kp.spreadMs,
+                        )
+                    }
                 } else {
-                    SkipSuggestion(
-                        workKey = key,
-                        kind = kind,
-                        suggestionMs = kp.suggestionMs!!,
-                        samples = kp.collected,
-                        needed = kp.needed,
-                        spreadMs = kp.spreadMs,
-                    )
+                    val offset = kp.suggestionMs
+                    if (offset == null) {
+                        null
+                    } else {
+                        SkipSuggestion(
+                            workKey = key,
+                            kind = kind,
+                            introStartMs = null,
+                            suggestionMs = offset,
+                            samples = kp.collected,
+                            needed = kp.needed,
+                            spreadMs = kp.spreadMs,
+                        )
+                    }
                 }
             }
             SkipLearnReply(progressText = progressText, suggestion = suggestion)
@@ -1768,7 +1793,7 @@ class PlayerActivity : Activity() {
                 // 不同步进来的话这一集就再也不会提示 —— 用户会觉得「刚学会的东西
                 // 没生效」，而那正是他第一次手动操作的那一集。
                 introSession.setLearned(
-                    outcome.intro?.let { IntroMarker(0L, it.endMs) },
+                    outcome.intro?.let { IntroMarker(it.startMs, it.endMs) },
                 )
                 if (outcome.outro != null) {
                     learnedOutroOffsetMs = outcome.outro.offsetMs
@@ -4463,8 +4488,10 @@ class PlayerActivity : Activity() {
         skipSuggestionShown[dedup] = s.samples
 
         val clock = EpisodeLabels.clock(s.suggestionMs)
+        // ⛔ 片头是**区间**（起点可以不是 0）：用户刚把 2:40 跳到 3:00，
+        //    提示必须写 2:40–3:00，写成 0:00–3:00 会让他以为识别错了。
         val where = if (s.kind == SkipKind.INTRO) {
-            "片头 00:00–$clock"
+            "片头 ${EpisodeLabels.clock(s.introStartMs ?: 0L)}–$clock"
         } else {
             "片尾 距末尾 $clock"
         }
@@ -4491,6 +4518,7 @@ class PlayerActivity : Activity() {
             val outcome = SkipLearningOutcome(
                 intro = if (s.kind == SkipKind.INTRO) {
                     LearnedIntro(
+                        startMs = s.introStartMs ?: 0L,
                         endMs = s.suggestionMs,
                         samples = s.samples,
                         spreadMs = s.spreadMs,
@@ -4521,7 +4549,9 @@ class PlayerActivity : Activity() {
             // 「当场学会」：把结论同步进正在播的状态机，这一集就能提示。
             if (workKey != s.workKey) return@run
             if (s.kind == SkipKind.INTRO) {
-                introSession.setLearned(IntroMarker(0L, s.suggestionMs))
+                introSession.setLearned(
+                    IntroMarker(s.introStartMs ?: 0L, s.suggestionMs),
+                )
             } else {
                 learnedOutroOffsetMs = s.suggestionMs
                 outroHandled = false

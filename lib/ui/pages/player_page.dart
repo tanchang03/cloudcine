@@ -992,6 +992,106 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
   // 片头标记（手标那一半）
   // -------------------------------------------------------------------
 
+  /// 给进度条加一层**右键菜单**：在进度条任意位置右键，直接在该位置标
+  /// 片头起点 / 终点。
+  ///
+  /// TV 上没有右键，直接返回原组件 —— 那边继续走 OSD 里的「片头」入口。
+  Widget _buildSeekBarSurface({
+    required Duration total,
+    required Widget child,
+  }) {
+    if (_isTv) return child;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        return GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onSecondaryTapDown: total <= Duration.zero
+              ? null
+              : (details) {
+                  const pad = 12.0;
+                  final usable = (width - pad * 2).clamp(1.0, double.infinity);
+                  final fraction =
+                      ((details.localPosition.dx - pad) / usable)
+                          .clamp(0.0, 1.0);
+                  final at = Duration(
+                    milliseconds: (fraction * total.inMilliseconds).round(),
+                  );
+                  unawaited(
+                    _showSeekBarIntroMenu(details.globalPosition, at),
+                  );
+                },
+          child: child,
+        );
+      },
+    );
+  }
+
+  /// 进度条右键菜单：把点击处的时间标成片头起点 / 终点。
+  ///
+  /// 复用 [_markIntro] 的落库路径 —— 只是把「当前位置」换成「点中的位置」。
+  Future<void> _showSeekBarIntroMenu(Offset global, Duration at) async {
+    final work = _work;
+    if (work == null) return;
+
+    final navigator = Navigator.of(context);
+    final anchor = Rect.fromCenter(center: global, width: 1, height: 1);
+    final marker = _controller.introMarker;
+    final atLabel = _fmtClock(at);
+
+    final picked = await showAnchoredMenu<_IntroAction>(
+      navigator: navigator,
+      anchor: anchor,
+      builder: (context) => AnchoredMenuPanel(
+        title: '片头标记',
+        maxWidth: 280,
+        children: [
+          _MenuTile(
+            child: _MenuRow(
+              label: '当前片头',
+              detail: marker == null
+                  ? '还没有（用下面两项标一次）'
+                  : '${_fmtClock(marker.start)} → ${_fmtClock(marker.end)}',
+              dim: marker == null,
+            ),
+          ),
+          _MenuTile(
+            onTap: () => Navigator.of(context).pop(_IntroAction.setStart),
+            child: _MenuRow(
+              label: '把这里设为片头起点',
+              detail: '$atLabel · 对整部作品生效',
+            ),
+          ),
+          _MenuTile(
+            onTap: () => Navigator.of(context).pop(_IntroAction.setEnd),
+            child: _MenuRow(
+              label: '把这里设为片头终点',
+              detail: '$atLabel · 对整部作品生效',
+            ),
+          ),
+          if (marker != null)
+            _MenuTile(
+              onTap: () => Navigator.of(context).pop(_IntroAction.jump),
+              child: _MenuRow(
+                label: '跳到片头',
+                detail: '回到 ${_fmtClock(marker.start)}',
+              ),
+            ),
+          if (work.hasManualSkip)
+            _MenuTile(
+              onTap: () => Navigator.of(context).pop(_IntroAction.clear),
+              child: const _MenuRow(
+                label: '清除手动标记',
+                detail: '自动学习的结果不动',
+              ),
+            ),
+        ],
+      ),
+    );
+    if (!mounted || picked == null) return;
+    await _markIntro(picked, at: at);
+  }
+
   /// 把「当前位置」记成片头起点 / 片头终点 / **片尾起点**，或清除整个标记。
   ///
   /// ## 为什么几个动作都写库、且写完**从库里重读**
@@ -1010,7 +1110,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
   /// 用户在第 1 集把播放头停在 41:30 说「这儿是片尾」，而第 1 集片长 43:00
   /// —— 落库的是 `90 秒`，不是 `41:30`。各集片长不同，绝对时间搬到第 2 集
   /// 就错位了。所以这里要**现算 `片长 - 当前位置`**，也就必须先知道片长。
-  Future<void> _markIntro(_IntroAction action) async {
+  Future<void> _markIntro(_IntroAction action, {Duration? at}) async {
     final work = _work;
     if (work == null) return;
 
@@ -1022,7 +1122,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
     }
 
     final repo = ref.read(mediaRepositoryProvider);
-    final ms = _controller.position.inMilliseconds;
+    // [at] = 进度条右键点中的时间；普通菜单走当前播放头。
+    final ms = (at ?? _controller.position).inMilliseconds;
     final String message;
 
     switch (action) {
@@ -1156,6 +1257,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
           workKey: work.key,
           kind: kind,
           anchor: anchor.anchor,
+          from: anchor.from,
           duration: anchor.duration,
           // 设备只用于排查，不参与聚合（见 `SkipSample.device`）。
           device: Platform.localHostname,
@@ -1238,10 +1340,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
       return;
     }
 
-    final clock = WorkSkipFormat.clock(p.suggestion!.inMilliseconds);
+    // ⛔ 片头是**区间**（起点可以不是 0）：用户刚把 2:40 跳到 3:00，
+    //    提示必须写 2:40–3:00，写成 0:00–3:00 会让他以为识别错了。
+    final intro = p.introSuggestion;
     final where = kind == SkipKind.intro
-        ? '片头 00:00–$clock'
-        : '片尾 距末尾 $clock';
+        ? '片头 ${WorkSkipFormat.clock(intro?.start.inMilliseconds)}–'
+            '${WorkSkipFormat.clock(intro?.end.inMilliseconds)}'
+        : '片尾 距末尾 ${WorkSkipFormat.clock(p.suggestion?.inMilliseconds)}';
     final outcome = progress.outcomeFor(kind);
     final workKey = work.key;
 
@@ -2082,6 +2187,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
             : (position.inMilliseconds / duration.inMilliseconds)
                 .clamp(0.0, 1.0));
 
+    // 片头区间在进度条上的位置（与独立窗口同一口径：看得见才谈得上判断
+    // 「它学得准不准」）。时长未知时不给 —— 比例没有意义。
+    final introMarker = controller.introMarker;
+    final introStart = introMarker != null && duration.inMilliseconds > 0
+        ? (introMarker.start.inMilliseconds / duration.inMilliseconds)
+            .clamp(0.0, 1.0)
+        : null;
+    final introEnd = introMarker != null && duration.inMilliseconds > 0
+        ? (introMarker.end.inMilliseconds / duration.inMilliseconds)
+            .clamp(0.0, 1.0)
+        : null;
+
     // ⛔ 控制栏贴着屏幕最下面，自身只有 6px 底内边距，而电视会把最下 27px
     // 裁掉 —— 那 6px 远不够，按钮那排的下半截会落进被切掉的一圈里
     // （TV 上图标放大到 34px，切掉一截很明显）。
@@ -2124,19 +2241,24 @@ class _PlayerPageState extends ConsumerState<PlayerPage> {
               ),
               Expanded(
                 child: ExcludeFocus(
-                  child: BufferedSlider(
-                    value: fraction,
-                    // 「已经缓存到这儿了」那一层。时长未知时是 null（不画）。
-                    //
-                    // ⚠️ 用的是**真实播放头**，不是 [_dragFraction]：拖拽只是预览，
-                    // mpv 的缓存并不会跟着预览值走，按预览算会画出一段假的缓冲。
-                    buffered: controller.bufferedFraction,
-                    onChangeStart: (v) => setState(() => _dragFraction = v),
-                    onChanged: (v) => setState(() => _dragFraction = v),
-                    onChangeEnd: (v) {
-                      setState(() => _dragFraction = null);
-                      unawaited(controller.seekToFraction(v));
-                    },
+                  child: _buildSeekBarSurface(
+                    total: duration,
+                    child: BufferedSlider(
+                      value: fraction,
+                      introStart: introStart,
+                      introEnd: introEnd,
+                      // 「已经缓存到这儿了」那一层。时长未知时是 null（不画）。
+                      //
+                      // ⚠️ 用的是**真实播放头**，不是 [_dragFraction]：拖拽只是预览，
+                      // mpv 的缓存并不会跟着预览值走，按预览算会画出一段假的缓冲。
+                      buffered: controller.bufferedFraction,
+                      onChangeStart: (v) => setState(() => _dragFraction = v),
+                      onChanged: (v) => setState(() => _dragFraction = v),
+                      onChangeEnd: (v) {
+                        setState(() => _dragFraction = null);
+                        unawaited(controller.seekToFraction(v));
+                      },
+                    ),
                   ),
                 ),
               ),
@@ -2810,6 +2932,14 @@ class _IntroMenu extends StatelessWidget {
           maxWidth: 330,
           onSelected: onAction,
           rows: (context, select) => [
+            // 右键快捷入口没有可见按钮，不提示的话用户只会用这两步法。
+            const _MenuTile(
+              child: _MenuRow(
+                label: '小提示',
+                detail: '在进度条上右键，可直接把点中的位置标成片头起点 / 终点',
+                dim: true,
+              ),
+            ),
             _MenuTile(
               child: _MenuRow(
                 label: marker == null

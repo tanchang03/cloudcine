@@ -477,16 +477,19 @@ class BrowseActivity : Activity() {
         // ⛔ 只在这一行真的存在时出现：光标停在空列表上时 `cur` 是 null，
         //    硬拼一个「发现「null」」出来只会让人以为界面坏了。
         if (!discovering && cur != null && cur.isDir) {
-            // 「只发现这一层」= 不递归。用户点它往往是因为「我知道新片就在这层，
-            // 别去翻我几百个子目录」（PC 端目录行那个按钮的同一诉求）。
-            actions.add(
-                "只发现「${cur.name}」这一层" to {
-                    doDiscover(cur.fid, childPath(cur.name), false, "「${cur.name}」")
-                },
-            )
+            // ⛔ 递归那一条**排在前面**：PC 端目录行上的「发现」默认就是递归
+            //    （点《古·乐·风·华·录》会连两个 Season 子目录一起扫）。电视端
+            //    原先先列「只发现这一层」，用户照顺序按第一项就会「什么都没发现」。
             actions.add(
                 "发现「${cur.name}」（含子目录）" to {
                     doDiscover(cur.fid, childPath(cur.name), true, "「${cur.name}」")
+                },
+            )
+            // 「只发现这一层」= 不递归。用户点它往往是因为「我知道新片就在这层，
+            // 别去翻我几百个子目录」—— 它是第二选项，不是默认。
+            actions.add(
+                "只发现「${cur.name}」这一层" to {
+                    doDiscover(cur.fid, childPath(cur.name), false, "「${cur.name}」")
                 },
             )
         }

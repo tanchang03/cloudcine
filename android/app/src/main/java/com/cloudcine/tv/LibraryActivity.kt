@@ -71,6 +71,8 @@ import com.cloudcine.tv.library.ScraperPipeline
 import com.cloudcine.tv.library.StartupSync
 import com.cloudcine.tv.library.SyncDecision
 import com.cloudcine.tv.library.Work
+import com.cloudcine.tv.library.WorkBranch
+import com.cloudcine.tv.library.WorkBranchIndex
 import com.cloudcine.tv.library.WorkDetailFormat
 import com.cloudcine.tv.library.dirPathOf
 import com.cloudcine.tv.library.fullPathOf
@@ -518,6 +520,21 @@ class LibraryActivity : Activity() {
     private lateinit var itemsSortBox: LinearLayout
     private lateinit var itemsSortScroll: HorizontalScrollView
 
+    // ── 简介页的「版」选择器（同一季的两套压制：DoVi / HDR）──
+    //
+    // ⛔ 只在 [detailHasVersionConflict] 时出现。普通的「第一季 / 第二季」
+    //    不画这一行 —— 那两季各自有各自的集号，叠在一起并不冲突，多一行
+    //    只会把列表往下挤。
+    // ⛔ 与排序胶囊一样**自己不吃焦点**：光标态由 [branchFocused] 驱动，
+    //    焦点始终留在 [itemsList] 上（见 [focusBranch]）。
+    private var detailBranches: List<WorkBranch> = emptyList()
+    private var detailHasVersionConflict = false
+    private var branchKey: String? = null
+    private var branchFocused = false
+    private var branchCursor = 0
+    private lateinit var branchBox: LinearLayout
+    private lateinit var branchScroll: HorizontalScrollView
+
     /** 单张卡片的宽度（像素），由 [computeGrid] 算一次，`getView` 反复用。 */
     private var cardW = 0
 
@@ -945,6 +962,27 @@ class LibraryActivity : Activity() {
         actionsScroll.addView(actionsBox, FrameLayout.LayoutParams(WRAP, WRAP))
         column.addView(actionsScroll, LinearLayout.LayoutParams(MATCH, WRAP))
 
+        // ── 「版」选择器（同一季的多套压制，进作品后才可能显示）──
+        // 位置在动作行与排序行之间：先回答「看哪一版」，再回答「怎么排」。
+        // ⛔ 自己不吃焦点：光标态由 `branchFocused` + `branchCursor` 驱动。
+        branchBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(GRID_PAD_DP), dp(4), dp(GRID_PAD_DP), dp(4))
+            isFocusable = false
+            isFocusableInTouchMode = false
+        }
+        branchScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFocusable = false
+            isFocusableInTouchMode = false
+            clipToPadding = false
+            clipChildren = false
+            visibility = View.GONE
+        }
+        branchScroll.addView(branchBox, FrameLayout.LayoutParams(WRAP, WRAP))
+        column.addView(branchScroll, LinearLayout.LayoutParams(MATCH, WRAP))
+
         // ── 剧集列表排序胶囊（进作品后才显示）──
         // 与一级导航的胶囊同一套样式语言（实心面明度区分「生效 / 光标 / 常态」，
         // 不描边）。放在列表上方，↑ 从首行进、↓ 回列表。
@@ -1192,7 +1230,13 @@ class LibraryActivity : Activity() {
         // 简介页那一整块（海报 / 信息 / 动作胶囊）在作品墙上是 GONE。
         detailHead.visibility = View.GONE
         actionsScroll.visibility = View.GONE
+        branchScroll.visibility = View.GONE
         actionsFocused = false
+        branchFocused = false
+        detailBranches = emptyList()
+        detailHasVersionConflict = false
+        branchKey = null
+        branchCursor = 0
         // ⛔ 收起/展开的是**滚动容器**，不是里面的 `LinearLayout`：
         //    只把子视图设成 GONE 的话，外面那层 `HorizontalScrollView` 还在，
         //    它会留一条高度为 0 却仍然参与焦点搜索的空壳。
@@ -1329,14 +1373,15 @@ class LibraryActivity : Activity() {
             itemsSortMode = ItemSortMode.MODIFIED_DESC
             itemsSortCursor = ItemSortMode.entries.indexOf(itemsSortMode)
             itemsSortFocused = false
+            branchFocused = false
+            branchCursor = 0
+            branchKey = null
+            level = Level.ITEMS
+            currentWork = work
             // ⛔ 保留 `items` 这个 `ArrayList` 本身（别重新赋值），只清空重填：
             //    适配器持有的是它。**也别先填一遍再清一遍** —— 那样
             //    `sortItems` 拿到的是空列表，剧集列表会永远是空的（不报错）。
-            items.clear()
-            items.addAll(sortItems(list ?: emptyList(), itemsSortMode))
-            level = Level.ITEMS
-            currentWork = work
-            itemsAdapter.notifyDataSetChanged()
+            applyDetailList(list ?: emptyList())
             worksGrid.visibility = View.GONE
             itemsList.visibility = View.VISIBLE
             // 简介页头部 + 动作胶囊 + 排序胶囊：三块都只在作品详情页出现。
@@ -1370,6 +1415,54 @@ class LibraryActivity : Activity() {
             focusDetailActions()
             itemsList.requestFocus()
         }
+    }
+
+    /**
+     * 按「版」过滤后重填剧集列表（进作品 / 原地刷新都走这里）。
+     *
+     * ## 「版」是什么
+     *
+     * 同一部剧在网盘上可能有两个**版本目录**（`Season 1（DoVi)` /
+     * `Season 1（HDR.Vivid.60fps）`）。它们解析出同一个作品键，合并成一部
+     * 作品之后，列表里 `S01E01…E19` 会各出现两遍 —— 用户分不清哪一行是
+     * 哪个版本。判据与 PC 端 `WorkBranchIndex` 逐条一致（见那边文档）。
+     *
+     * ⛔ 默认选中**续播那一集所在的那一版**：用户点开这部剧最可能就是想
+     *    接着上次看，把他丢到另一版的第 1 集是另一种莫名其妙。没有续播时
+     *    选第一版。
+     *
+     * ⛔ 只有「两条以上分支、且其中两条同季」时才启用；普通的
+     *    第一季 / 第二季不画「版」行，列表照旧摊平（版式与改造前一致）。
+     */
+    private fun applyDetailList(list: List<LibraryItem>) {
+        val workKey = currentWork?.key.orEmpty()
+        val index = WorkBranchIndex.build(list) { workKey }
+        val branches = index.branchesOf(workKey)
+        detailBranches = branches
+        detailHasVersionConflict = index.hasVersionConflict(workKey) && branches.size >= 2
+
+        if (!detailHasVersionConflict) {
+            branchKey = null
+            branchFocused = false
+            branchCursor = 0
+        } else {
+            val kept = branchKey
+            val primaryId = PlayTarget.resolve(list)?.id
+            branchKey = when {
+                kept != null && branches.any { it.key == kept } -> kept
+                primaryId != null ->
+                    branches.firstOrNull { b -> b.items.any { it.id == primaryId } }?.key
+                        ?: branches.first().key
+                else -> branches.first().key
+            }
+            branchCursor = branches.indexOfFirst { it.key == branchKey }.coerceAtLeast(0)
+        }
+
+        val scoped = branchKey?.let { key -> branches.firstOrNull { it.key == key }?.items } ?: list
+        items.clear()
+        items.addAll(sortItems(scoped, itemsSortMode))
+        itemsAdapter.notifyDataSetChanged()
+        buildBranchBar()
     }
 
     /**
@@ -1411,10 +1504,8 @@ class LibraryActivity : Activity() {
             if (currentWork?.key != cur.key) return@run
             val w = pair?.second ?: cur
             val keep = itemsList.selectedItemPosition
-            items.clear()
-            items.addAll(sortItems(pair?.first ?: emptyList(), itemsSortMode))
             currentWork = w
-            itemsAdapter.notifyDataSetChanged()
+            applyDetailList(pair?.first ?: emptyList())
             paintDetailHead()
             buildDetailActions()
             title.text = "媒体库 / ${w.title}"
@@ -1474,9 +1565,15 @@ class LibraryActivity : Activity() {
         // 回作品墙时这三块都是不可见的。
         detailHead.visibility = View.GONE
         actionsScroll.visibility = View.GONE
+        branchScroll.visibility = View.GONE
         itemsSortScroll.visibility = View.GONE
         actionsFocused = false
+        branchFocused = false
         itemsSortFocused = false
+        detailBranches = emptyList()
+        detailHasVersionConflict = false
+        branchKey = null
+        branchCursor = 0
         loadWorks()
     }
 
@@ -2094,6 +2191,86 @@ class LibraryActivity : Activity() {
     }
 
     // ------------------------------------------------------------------
+    // 简介页的「版」选择器
+    //
+    // 只在同一部剧有两个**同季**的版本目录时出现（DoVi / HDR 两套压制）。
+    // 与排序胶囊同一套样式语言，但它管的是「看哪一版」，不是「怎么排」。
+    // ------------------------------------------------------------------
+
+    /** 重画「版」选择器；没有版本冲突时整行 `GONE`。 */
+    private fun buildBranchBar() {
+        branchBox.removeAllViews()
+        val show = detailHasVersionConflict && detailBranches.size >= 2
+        branchScroll.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) return
+        // 一个小标签，说明这一行是什么 —— 否则用户只看到两个目录名。
+        branchBox.addView(
+            TextView(this).apply {
+                text = "版"
+                setTextColor(MUTED)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setPadding(dp(4), 0, dp(10), 0)
+                gravity = Gravity.CENTER_VERTICAL
+                isFocusable = false
+                isFocusableInTouchMode = false
+            },
+        )
+        for ((i, b) in detailBranches.withIndex()) {
+            branchBox.addView(
+                branchChip(
+                    b,
+                    isCurrent = b.key == branchKey,
+                    isCursor = branchFocused && i == branchCursor,
+                ),
+            )
+        }
+        // +1：第 0 个孩子是「版」标签。
+        revealChip(branchScroll, branchBox, branchCursor + 1)
+    }
+
+    /** 一颗「版」胶囊。尺寸 / 圆角 / 配色与 [itemsSortChip] 同款。 */
+    private fun branchChip(b: WorkBranch, isCurrent: Boolean, isCursor: Boolean): TextView =
+        TextView(this).apply {
+            text = b.title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            maxLines = 1
+            isSingleLine = true
+            isFocusable = false
+            isFocusableInTouchMode = false
+            gravity = Gravity.CENTER
+            val (bBg, bFg) = chipColors(focused = isCursor, active = isCurrent)
+            background = GradientDrawable().apply {
+                cornerRadius = dp(18).toFloat()
+                setColor(bBg)
+            }
+            setTextColor(bFg)
+            layoutParams = LinearLayout.LayoutParams(WRAP, WRAP).apply { rightMargin = dp(8) }
+        }
+
+    /** ←→ 在「版」里移光标。**不换版**：换版只发生在 OK 时。 */
+    private fun moveBranch(delta: Int) {
+        if (detailBranches.isEmpty()) return
+        branchCursor = (branchCursor + delta + detailBranches.size) % detailBranches.size
+        buildBranchBar()
+        infoLine.text = "OK 只看「${detailBranches[branchCursor].title}」"
+    }
+
+    /** OK：只显示光标所在的那一版，并回到列表第一行（不抢焦点）。 */
+    private fun applyBranch() {
+        val b = detailBranches.getOrNull(branchCursor) ?: return
+        branchKey = b.key
+        items.clear()
+        items.addAll(sortItems(b.items, itemsSortMode))
+        itemsAdapter.notifyDataSetChanged()
+        // 动作行里的「选集 N 集」读 items.size —— 换了版要一起重画。
+        buildDetailActions()
+        itemsList.setSelection(0)
+        buildBranchBar()
+        infoLine.text = "已看「${b.title}」· ←→ 换版 · ↓ 到列表"
+    }
+
+    // ------------------------------------------------------------------
     // 剧集列表（作品详情页）的排序胶囊
     //
     // 与一级导航的胶囊**同一套样式语言**（实心面明度区分「生效 / 光标 / 常态」，
@@ -2280,29 +2457,52 @@ class LibraryActivity : Activity() {
      */
     private fun focusDetailActions() {
         itemsSortFocused = false
+        branchFocused = false
         actionsFocused = true
         paintDetailActions()
+        buildBranchBar()
         buildItemsSortBar()
         repaintSelectedItemRow()
         // ⛔ 提示里**不许**再写「↑ 回作品墙」：方向键不退出这一页，退出只认返回键。
         infoLine.text = "←→ 选动作 · OK 执行 · ↓ 到列表 · 返回 回作品墙"
     }
 
+    /**
+     * ↓ 从动作行进「版」选择器（只在有版本冲突时存在）。
+     *
+     * 与其它 `focus*` 同一套：清掉另外两行的光标态、自己接管 ←→。
+     * 焦点仍留在列表上，所以这里**不** `requestFocus()`。
+     */
+    private fun focusBranch() {
+        actionsFocused = false
+        itemsSortFocused = false
+        branchFocused = true
+        paintDetailActions()
+        buildBranchBar()
+        buildItemsSortBar()
+        repaintSelectedItemRow()
+        infoLine.text = "←→ 换版 · OK 只看这一版 · ↑ 到动作 · ↓ 到排序"
+    }
+
     /** ↑ 从列表首行进排序胶囊：胶囊吃光标态，列表的选中高亮**收掉**（理由同 [focusDetailActions]）。 */
     private fun focusItemsSort() {
         actionsFocused = false
+        branchFocused = false
         itemsSortFocused = true
         paintDetailActions()
+        buildBranchBar()
         buildItemsSortBar()
         repaintSelectedItemRow()
         infoLine.text = "OK 应用排序 · ↑ 到动作 · ↓ 返回列表"
     }
 
-    /** 把光标交回列表（两行胶囊都失去光标态、选中高亮恢复），并还原底部提示。 */
+    /** 把光标交回列表（几行胶囊都失去光标态、选中高亮恢复），并还原底部提示。 */
     private fun focusItemsList() {
         actionsFocused = false
+        branchFocused = false
         itemsSortFocused = false
         paintDetailActions()
+        buildBranchBar()
         buildItemsSortBar()
         repaintSelectedItemRow()
         // ⛔ 光标在胶囊上时底部那行被改成了「OK 应用排序…」，交回列表要还原。
@@ -2430,7 +2630,18 @@ class LibraryActivity : Activity() {
                 Log.e(TAG, "取播放目标失败：${w.key}", err)
                 return@run
             }
-            val target = PlayTarget.resolve(list ?: emptyList())
+            val all = list ?: emptyList()
+            // ⛔ 站在简介页且手选了某一版时，只在这一版里挑续播 / 第一集：
+            //    用户刚点了「Season 1（DoVi)」，播放按钮却从另一版起播，
+            //    等于这一行选择器白画。读库仍按季集顺序（PlayTarget 的输入契约），
+            //    不要拿列表上那份「修改时间倒序」的 items 去挑。
+            val scoped = if (level == Level.ITEMS && currentWork?.key == w.key && branchKey != null) {
+                val index = WorkBranchIndex.build(all) { w.key }
+                index.branchesOf(w.key).firstOrNull { it.key == branchKey }?.items ?: all
+            } else {
+                all
+            }
+            val target = PlayTarget.resolve(scoped)
             if (target == null) {
                 status.text = "「${w.title}」下没有可播放的文件"
                 return@run
@@ -4518,7 +4729,14 @@ class LibraryActivity : Activity() {
                 KeyEvent.KEYCODE_ENTER,
                 KeyEvent.KEYCODE_NUMPAD_ENTER,
                 -> if (down) applyAction()
-                KeyEvent.KEYCODE_DPAD_DOWN -> if (down) focusItemsSort()
+                // 动作行下面是「版」行（有版本冲突时才存在），再往下才是排序。
+                KeyEvent.KEYCODE_DPAD_DOWN -> if (down) {
+                    if (detailHasVersionConflict && detailBranches.size >= 2) {
+                        focusBranch()
+                    } else {
+                        focusItemsSort()
+                    }
+                }
                 // ⛔ 动作行是**最上面那一层**，↑ 在这里**吃掉但不做任何事**。
                 //
                 //    这里原先接的是 `backToWorks()`，理由是「再往上没有东西了，
@@ -4545,6 +4763,25 @@ class LibraryActivity : Activity() {
             return true
         }
 
+        // ── 「版」选择器拿到光标：←→ 移、OK 换版、↓ 到排序、↑ 到动作 ──
+        // 屏幕上的顺序是 动作行 → 版 → 排序；只在有版本冲突时这一行才存在，
+        // 所以两支的上下邻居都按同一个条件分流。
+        if (branchFocused) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> if (down) moveBranch(-1)
+                KeyEvent.KEYCODE_DPAD_RIGHT -> if (down) moveBranch(1)
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER,
+                -> if (down) applyBranch()
+                KeyEvent.KEYCODE_DPAD_DOWN -> if (down) focusItemsSort()
+                KeyEvent.KEYCODE_DPAD_UP -> if (down) focusDetailActions()
+                KeyEvent.KEYCODE_MENU -> if (down) openMenu()
+                else -> return super.dispatchKeyEvent(event)
+            }
+            return true
+        }
+
         // ── 剧集列表的排序胶囊拿到光标：←→ 移光标、OK 生效、↓/返回 回列表、↑ 到动作行 ──
         // ⛔ 只在 `Level.ITEMS` 下有意义：作品墙那一层没有这个胶囊。放在「海报墙 /
         //    剧集列表」通用分支**之前**，优先吃掉这些键，避免它们泄漏到底下的列表。
@@ -4559,10 +4796,17 @@ class LibraryActivity : Activity() {
                 // ⛔ 返回键同上，由 [handleBack] 统一处理 —— 那里是「回作品墙」，
                 //    不是「往下走一层」：排序胶囊上按返回该退出这一页。
                 KeyEvent.KEYCODE_DPAD_DOWN -> if (down) focusItemsList()
-                // ⛔ 排序胶囊上面**还有动作行**，所以 ↑ 是「再上一层」而不是
-                //    「回作品墙」。动作行之上已经没有层了，那里再按 ↑ 是**无事**
-                //    （⛔ 不是退出这一页 —— 见那一支的说明）。
-                KeyEvent.KEYCODE_DPAD_UP -> if (down) focusDetailActions()
+                // ⛔ 排序胶囊上面**还有动作行**（有版本冲突时中间还夹着「版」），
+                //    所以 ↑ 是「再上一层」而不是「回作品墙」。动作行之上已经
+                //    没有层了，那里再按 ↑ 是**无事**（⛔ 不是退出这一页 —— 见
+                //    那一支的说明）。
+                KeyEvent.KEYCODE_DPAD_UP -> if (down) {
+                    if (detailHasVersionConflict && detailBranches.size >= 2) {
+                        focusBranch()
+                    } else {
+                        focusDetailActions()
+                    }
+                }
                 KeyEvent.KEYCODE_MENU -> if (down) openMenu()
                 // ⛔ 不认识的键放行（音量、电源、HDMI…），别把遥控器全吞了。
                 else -> return super.dispatchKeyEvent(event)

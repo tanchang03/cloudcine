@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import 'intro_marker.dart';
+
 /// 片头还是片尾。
 ///
 /// 存名字而不是序号（见 `SkipSamples.kind`）：加一种类型时序号会整体错位，
@@ -35,6 +37,7 @@ class SkipSample {
     required this.workKey,
     required this.kind,
     required this.anchor,
+    this.from,
     required this.duration,
     this.negative = false,
     this.device = '',
@@ -48,8 +51,14 @@ class SkipSample {
   final String workKey;
   final SkipKind kind;
 
-  /// 落点。片头 = 从开头跳到的位置；片尾 = 「不想再看」的位置。
+  /// 落点。片头 = 跳到的位置（片头终点）；片尾 = 「不想再看」的位置。
   final Duration anchor;
+
+  /// 片头样本的**跳转起点**（片头起点）；片尾样本为 `null`。
+  ///
+  /// ⚠️ `null` 还表示「这条样本来自旧版本」—— 那时的语义固定是
+  ///    `0 → anchor`，聚合时按起点 0 处理（见 `SkipAnchor.from`）。
+  final Duration? from;
 
   /// 这次播放的总时长。
   final Duration duration;
@@ -98,6 +107,7 @@ class SkipAnchor {
     required this.anchor,
     required this.duration,
     required this.playStart,
+    this.from,
   });
 
   final Duration anchor;
@@ -105,16 +115,31 @@ class SkipAnchor {
 
   /// 这次播放**是从哪儿开始的**。
   ///
-  /// 判片头必须用它：续播（从上次位置继续）时「0 → 落点」这个区间
-  /// 根本不成立 —— 用户没看过那段，也就谈不上「跳过」。
+  /// 判片头必须用它：续播（从上次位置继续）时「跳到落点」这个区间
+  /// 是否完整、用户有没有看过起点之前的内容，都与它有关。
   final Duration playStart;
+
+  /// 这次跳转的**起点**（`from → anchor`）。
+  ///
+  /// 片头不再假设「从 0 开始」：很多剧集是**冷开场两分多钟之后**才是片头
+  /// （实测《黑岛监狱》2:40–3:00）。只记终点的话，学出来的区间只能是
+  /// `[0, 3:00]`，自动跳过一次会连带把 2:40 的正片丢掉。
+  ///
+  ///   * 片头样本：用户实际拖动的起点；
+  ///   * 片尾样本：`null`（片尾只需要「从哪儿不想看了」这一个点）。
+  ///
+  /// ⚠️ 旧数据没有这一项（`null`）：那些样本的语义就是「从 0 跳到落点」，
+  ///    聚合时按 `from = 0` 处理，与写入它们时的行为一致。
+  final Duration? from;
 
   /// 落点距末尾的偏移。判片尾用它（各集片长不同，绝对时间不可比）。
   Duration get offset => duration - anchor;
 
   @override
-  String toString() =>
-      'SkipAnchor(${anchor.inSeconds}s, 起播 ${playStart.inSeconds}s)';
+  String toString() => from == null
+      ? 'SkipAnchor(${anchor.inSeconds}s, 起播 ${playStart.inSeconds}s)'
+      : 'SkipAnchor(${from!.inSeconds}s→${anchor.inSeconds}s, '
+          '起播 ${playStart.inSeconds}s)';
 }
 
 /// 一次 seek 的观测。
@@ -172,6 +197,7 @@ class SkipAnchorCollector {
   final Duration minSeekDelta;
 
   Duration? _pending;
+  Duration? _pendingFrom;
   Duration? _pendingDuration;
   Duration _playStart = Duration.zero;
 
@@ -203,6 +229,7 @@ class SkipAnchorCollector {
   void noteSeek(SeekObservation obs) {
     // 任何一次 seek 都先作废上一个待确认落点：用户在那儿没停下来。
     _pending = null;
+    _pendingFrom = null;
     _pendingDuration = null;
 
     if (obs.rate != 1.0) return;
@@ -211,6 +238,9 @@ class SkipAnchorCollector {
     if (obs.to - obs.from < minSeekDelta) return;
 
     _pending = obs.to;
+    // 起点与终点一起记：片头是**一段区间**，只留终点会让学出来的区间
+    // 永远从 0 开始（见 `SkipAnchor.from`）。
+    _pendingFrom = obs.from;
     _pendingDuration = obs.duration;
   }
 
@@ -237,6 +267,7 @@ class SkipAnchorCollector {
 
     if (position < pending) {
       _pending = null;
+      _pendingFrom = null;
       _pendingDuration = null;
       return null;
     }
@@ -244,13 +275,16 @@ class SkipAnchorCollector {
     if (position - pending < stableWatch) return null;
 
     final duration = _pendingDuration!;
+    final from = _pendingFrom;
     _pending = null;
+    _pendingFrom = null;
     _pendingDuration = null;
 
     final anchor = SkipAnchor(
       anchor: pending,
       duration: duration,
       playStart: _playStart,
+      from: from,
     );
     if (SkipLearning.classify(anchor) != SkipKind.intro) return null;
     if (_introEmitted) return null;
@@ -282,6 +316,7 @@ class SkipAnchorCollector {
     required Duration duration,
   }) {
     _pending = null;
+    _pendingFrom = null;
     _pendingDuration = null;
     if (duration <= Duration.zero) return null;
 
@@ -300,6 +335,7 @@ class SkipAnchorCollector {
   /// 起播位置也要重记，否则下一集会被当成「从头起播」而其实不是。
   void reset() {
     _pending = null;
+    _pendingFrom = null;
     _pendingDuration = null;
     _playStart = Duration.zero;
     _introEmitted = false;
@@ -307,26 +343,41 @@ class SkipAnchorCollector {
   }
 }
 
-/// 学习出的**片头**：`[0, end]`。
+/// 学习出的**片头**：`[start, end]`。
+///
+/// ## ⛔ 起点不再恒为 0
+///
+/// 旧模型假设「片头总在开头」，于是只学终点、起点写死 0。真实剧集里大量
+/// 片头在**冷开场之后**（实测《黑岛监狱》2:40–3:00）—— 那样学出来的
+/// `[0, 3:00]` 自动跳一次会连带把 2 分多钟正片丢掉。现在起点与终点都从
+/// 用户实际拖动的那一段聚合出来。
 class LearnedIntro {
   const LearnedIntro({
+    required this.start,
     required this.end,
     required this.samples,
     required this.spread,
   });
 
-  /// 片头终点。起点恒为 `0`（片头总在开头）。
+  /// 片头起点。
+  final Duration start;
+
+  /// 片头终点。
   final Duration end;
 
   /// 参与聚合的样本数。
   final int samples;
 
   /// 中位绝对偏差（MAD）—— 「各集落点有多集中」。越小越可信。
+  /// 取起点与终点两个 MAD 里较大的一个。
   final Duration spread;
+
+  Duration get length => end - start;
 
   @override
   String toString() =>
-      'LearnedIntro(0→${end.inSeconds}s, $samples 样本, 散布 ${spread.inSeconds}s)';
+      'LearnedIntro(${start.inSeconds}s→${end.inSeconds}s, '
+      '$samples 样本, 散布 ${spread.inSeconds}s)';
 }
 
 /// 学习出的**片尾**：只有「距末尾的偏移」一个数。
@@ -407,6 +458,7 @@ class SkipKindProgress {
     required this.status,
     required this.spread,
     this.suggestion,
+    this.introSuggestion,
   });
 
   final SkipKind kind;
@@ -425,17 +477,20 @@ class SkipKindProgress {
   /// 这批落点的 MAD。
   final Duration spread;
 
-  /// **低置信候选**:样本不足但落点集中、中位数在窗口内时的那个中位数。
-  /// 片头 = 终点;片尾 = 距末尾偏移。仅 [status] 为
-  /// [SkipLearnStatus.collecting] 时非 `null`。
+  /// **低置信候选（片尾）**：样本不足但落点集中、中位数在窗口内时的
+  /// 「距末尾偏移」。仅 [status] 为 [SkipLearnStatus.collecting] 时非 `null`。
   ///
   /// ⚠️ 它**不是**正式结论,不会自己生效,要用户在 UI 上点一次确认。
-  /// 这是设计文档 §八「先提示,再自动」的 P1 阶段:用一次用户裁决替代
-  /// 「攒够 3 集」,把生效从第 4 集提前到第 1 集,而误跳风险为零 ——
-  /// 确认之前播放器什么都不会做。
   final Duration? suggestion;
 
-  bool get hasSuggestion => suggestion != null;
+  /// **低置信候选（片头）**：起点与终点都从样本里来。
+  ///
+  /// 与 [suggestion] 分开放，是因为片头现在是一段**区间**（起点可以不是 0），
+  /// 而片尾仍然只有一个数（距末尾偏移）。合成一个 `Duration` 会把片头的
+  /// 起点藏回去 —— 那正是这次要修的问题。
+  final IntroMarker? introSuggestion;
+
+  bool get hasSuggestion => suggestion != null || introSuggestion != null;
 
   /// 还差几条才能自动生效;已经 learned 时为 0。
   int get remaining => collected >= needed ? 0 : needed - collected;
@@ -465,15 +520,26 @@ class SkipLearningProgress {
   /// 会把「还没采到样本」的那一类凭空固化成一个结论。
   SkipLearningOutcome outcomeFor(SkipKind kind) {
     final p = of(kind);
+    if (kind == SkipKind.intro) {
+      final marker = p.introSuggestion;
+      if (marker == null) return const SkipLearningOutcome();
+      return SkipLearningOutcome(
+        intro: LearnedIntro(
+          start: marker.start,
+          end: marker.end,
+          samples: p.collected,
+          spread: p.spread,
+        ),
+      );
+    }
     final value = p.suggestion;
     if (value == null) return const SkipLearningOutcome();
     return SkipLearningOutcome(
-      intro: kind == SkipKind.intro
-          ? LearnedIntro(end: value, samples: p.collected, spread: p.spread)
-          : null,
-      outro: kind == SkipKind.outro
-          ? LearnedOutro(offset: value, samples: p.collected, spread: p.spread)
-          : null,
+      outro: LearnedOutro(
+        offset: value,
+        samples: p.collected,
+        spread: p.spread,
+      ),
     );
   }
 
@@ -489,6 +555,23 @@ class _Cluster {
 
   final int count;
   final Duration? center;
+  final Duration spread;
+  final bool withinWindow;
+}
+
+/// 片头的两个中位数（起点、终点）合在一起。
+class _IntroCluster {
+  const _IntroCluster({
+    required this.count,
+    required this.start,
+    required this.end,
+    required this.spread,
+    required this.withinWindow,
+  });
+
+  final int count;
+  final Duration? start;
+  final Duration? end;
   final Duration spread;
   final bool withinWindow;
 }
@@ -534,15 +617,28 @@ abstract final class SkipLearning {
   // 分类窗口
   // ------------------------------------------------------------------
 
-  /// 片头落点的下界。比这更短的「片头」跳过去毫无意义，只是让画面抖一下。
+  /// 片头**终点**的下界。比这更短的「片头」跳过去毫无意义，只是让画面抖一下。
   static const Duration introMinAnchor = Duration(seconds: 15);
 
-  /// 片头落点的上界。**再晚就不是片头了。**
+  /// 片头**终点**的上界。**再晚就不是片头了。**
   ///
-  /// 一集电视剧的片头总在开头，3 分钟这个值取得很宽松（连「冷开场 2 分半
-  /// 的长片头」都容得下）。它的作用是挡住「用户拖到第 20 分钟看剧情」
-  /// 被当成片头 —— 那种情况下自动跳过去会让用户直接丢掉半集内容。
-  static const Duration introMaxAnchor = Duration(minutes: 3);
+  /// 旧版写死 3 分钟，前提是「片头总在开头」。真实片源里冷开场之后的片头
+  /// 常见于 2~8 分钟，所以上界放宽到 15 分钟（与文件章节那条路
+  /// `IntroMarkerDetector.maxStart` 同口径）。挡住「用户拖到第 20 分钟看
+  /// 剧情」靠的还是这一条 —— 那种情况下自动跳过去会丢掉半集内容。
+  static const Duration introMaxEnd = Duration(minutes: 15);
+
+  /// **旧样本**（没有起点、语义固定为 `0 → anchor`）的终点上界。
+  ///
+  /// 单独留 3 分钟而不是跟着 [introMaxEnd] 放宽：旧样本本来就是按「片头在
+  /// 开头」采集的，把第 10 分钟的落点也算成旧式片头，反而会把历史噪声带进
+  /// 新结论。等这条作品攒够 3 条**带起点**的新样本，旧样本就自然淘汰。
+  static const Duration introLegacyMaxEnd = Duration(minutes: 3);
+
+  /// 片头区间本身的长度上下界。与文件章节那条路（`IntroMarkerDetector`）
+  /// 同口径：太短只是画面抖一下，太长更可能是把正片整段标成了片头。
+  static const Duration introMinLength = Duration(seconds: 5);
+  static const Duration introMaxLength = Duration(minutes: 10);
 
   /// 只有起播位置早于这个值，才认为这一集是**从头起播**的。
   ///
@@ -597,10 +693,27 @@ abstract final class SkipLearning {
       return SkipKind.outro;
     }
 
-    // 片头必须**从头起播**：续播时用户没看过开头。
+    // 片头必须接近**从头起播**：续播到一集中间再拖一次，大概率是在找位置，
+    // 不是在跳片头。
     if (anchor.playStart > fromStartMax) return null;
+
+    final from = anchor.from;
+    if (from == null) {
+      // 旧样本（或旧版本传上来的回报）：语义固定是 `0 → anchor`。
+      if (anchor.anchor < introMinAnchor) return null;
+      if (anchor.anchor > introLegacyMaxEnd) return null;
+      return SkipKind.intro;
+    }
+
+    // 新样本：**起点和终点都要在窗口里**，且区间长度合理。
+    // 这正是不再把 `[0, end]` 硬当成片头的那一步 —— 2:40→3:00 学出来
+    // 就是 2:40→3:00，而不是 0→3:00。
     if (anchor.anchor < introMinAnchor) return null;
-    if (anchor.anchor > introMaxAnchor) return null;
+    if (anchor.anchor > introMaxEnd) return null;
+    if (from > introMaxEnd) return null;
+    final length = anchor.anchor - from;
+    if (length < introMinLength) return null;
+    if (length > introMaxLength) return null;
     return SkipKind.intro;
   }
 
@@ -623,13 +736,7 @@ abstract final class SkipLearning {
   /// 摊开给用户看,并提供一次「要不要提前生效」的裁决机会。
   static SkipLearningProgress progress(List<SkipSample> samples) =>
       SkipLearningProgress(
-        intro: _kindProgress(
-          samples,
-          SkipKind.intro,
-          introMinAnchor,
-          introMaxAnchor,
-          introMaxSpread,
-        ),
+        intro: _introProgress(samples),
         outro: _kindProgress(
           samples,
           SkipKind.outro,
@@ -639,19 +746,16 @@ abstract final class SkipLearning {
         ),
       );
 
-  /// 学出片头区间（`[0, end]`）。认不出来返回 `null`。
+  /// 学出片头区间（`[start, end]`）。认不出来返回 `null`。
   static LearnedIntro? learnIntro(List<SkipSample> samples) {
-    final c = _cluster(
-      _positiveValues(samples, SkipKind.intro, intro: true),
-      introMinAnchor,
-      introMaxAnchor,
-    );
+    final c = _introCluster(samples);
     if (c.count < minSamples) return null;
     if (c.spread > introMaxSpread) return null;
     if (!c.withinWindow) return null;
 
     return LearnedIntro(
-      end: c.center!,
+      start: c.start!,
+      end: c.end!,
       samples: c.count,
       spread: c.spread,
     );
@@ -687,6 +791,95 @@ abstract final class SkipLearning {
           if (s.kind == kind && !s.negative) intro ? s.anchor : s.offset,
       ];
 
+  /// 片头那一类的学习进度。
+  ///
+  /// 与片尾**不是同一套**：片尾只有一个值（距末尾偏移），片头是一段区间，
+  /// 进度与候选都必须同时带上起点和终点。
+  static SkipKindProgress _introProgress(List<SkipSample> samples) {
+    final c = _introCluster(samples);
+    final negative =
+        samples.where((s) => s.kind == SkipKind.intro && s.negative).length;
+    final status = _statusOfRaw(c.count, c.spread, c.withinWindow, introMaxSpread);
+    final suggestion = status == SkipLearnStatus.collecting &&
+            c.start != null &&
+            c.end != null
+        ? IntroMarker(start: c.start!, end: c.end!)
+        : null;
+
+    return SkipKindProgress(
+      kind: SkipKind.intro,
+      collected: c.count,
+      negative: negative,
+      needed: minSamples,
+      status: status,
+      spread: c.spread,
+      introSuggestion: suggestion,
+    );
+  }
+
+  /// 片头样本 → 起点 / 终点两个中位数 + 各自 MAD。
+  ///
+  /// **优先只看带起点的新样本**：只要攒到一条，就说明采集侧已经能给出区间，
+  /// 这时把旧样本按 `from = 0` 混进来只会把起点往 0 拽（正是要修的错）。
+  /// 一条新样本都没有时，才整体退回旧语义（`0 → anchor`），保证升级后的
+  /// 存量作品不会突然失去结论。
+  static _IntroCluster _introCluster(List<SkipSample> samples) {
+    final positive = <SkipSample>[
+      for (final s in samples)
+        if (s.kind == SkipKind.intro && !s.negative) s,
+    ];
+    final modern = <SkipSample>[
+      for (final s in positive)
+        if (s.from != null) s,
+    ];
+
+    final chosen = modern.isNotEmpty ? modern : positive;
+    if (chosen.isEmpty) {
+      return const _IntroCluster(
+        count: 0,
+        start: null,
+        end: null,
+        spread: Duration.zero,
+        withinWindow: false,
+      );
+    }
+
+    final isLegacy = modern.isEmpty;
+    final starts = <Duration>[
+      for (final s in chosen) isLegacy ? Duration.zero : s.from!,
+    ];
+    final ends = <Duration>[for (final s in chosen) s.anchor];
+
+    final startCluster = _cluster(starts, Duration.zero, introMaxEnd);
+    final endCluster = _cluster(
+      ends,
+      introMinAnchor,
+      isLegacy ? introLegacyMaxEnd : introMaxEnd,
+    );
+    final start = startCluster.center;
+    final end = endCluster.center;
+    final spread = startCluster.spread > endCluster.spread
+        ? startCluster.spread
+        : endCluster.spread;
+
+    var within = start != null &&
+        end != null &&
+        startCluster.withinWindow &&
+        endCluster.withinWindow;
+    if (within) {
+      final length = end - start;
+      within = length >= introMinLength && length <= introMaxLength;
+    }
+
+    return _IntroCluster(
+      count: chosen.length,
+      start: start,
+      end: end,
+      spread: spread,
+      withinWindow: within,
+    );
+  }
+
   static SkipKindProgress _kindProgress(
     List<SkipSample> samples,
     SkipKind kind,
@@ -721,11 +914,19 @@ abstract final class SkipLearning {
     );
   }
 
-  static SkipLearnStatus _statusOf(_Cluster c, Duration maxSpread) {
-    if (c.count == 0) return SkipLearnStatus.noSamples;
-    if (c.spread > maxSpread) return SkipLearnStatus.tooSpread;
-    if (!c.withinWindow) return SkipLearnStatus.outOfWindow;
-    if (c.count >= minSamples) return SkipLearnStatus.learned;
+  static SkipLearnStatus _statusOf(_Cluster c, Duration maxSpread) =>
+      _statusOfRaw(c.count, c.spread, c.withinWindow, maxSpread);
+
+  static SkipLearnStatus _statusOfRaw(
+    int count,
+    Duration spread,
+    bool withinWindow,
+    Duration maxSpread,
+  ) {
+    if (count == 0) return SkipLearnStatus.noSamples;
+    if (spread > maxSpread) return SkipLearnStatus.tooSpread;
+    if (!withinWindow) return SkipLearnStatus.outOfWindow;
+    if (count >= minSamples) return SkipLearnStatus.learned;
     return SkipLearnStatus.collecting;
   }
 

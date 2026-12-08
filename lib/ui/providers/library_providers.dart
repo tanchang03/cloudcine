@@ -13,6 +13,7 @@ import '../../domain/services/item_sort.dart';
 import '../../domain/services/missing_media.dart';
 import '../../domain/services/play_target.dart';
 import '../../domain/services/skip_learning.dart';
+import '../../domain/services/work_branch_index.dart';
 import 'app_providers.dart';
 import 'library_refresh_providers.dart';
 import 'settings_providers.dart';
@@ -970,12 +971,28 @@ class WorkDetail {
     this.mergedSources = const [],
     this.maxPositions = const {},
     this.resumePositions = const {},
+    this.branches = const [],
+    this.hasVersionConflict = false,
   });
 
   final MediaWork work;
 
   /// 全部文件，已按「季 → 集 → 名称」排序
   final List<MediaItem> items;
+
+  /// 同一部剧的**来源分支**（同一父目录下的几个版本目录）。
+  ///
+  /// 只有一条时列表为空 —— 详情页据此决定画不画「版」选择器（见
+  /// [WorkBranchIndex]）。2026-12-08 现场：《古·乐·风·华·录》的两个
+  /// `Season 1（…）` 目录各 19 集，合并后必须能分开看。
+  final List<WorkBranch> branches;
+
+  /// 两条以上分支是不是**同一季的两套压制**（`Season 1（DoVi)` vs
+  /// `Season 1（HDR）`）。
+  ///
+  /// `false` 时分支只是不同的季（`/剧/第一季/`、`/剧/第二季/`）——
+  /// 季选择器已经能分层，再画一条「版」只是噪音。
+  final bool hasVersionConflict;
 
   /// 每条文件的**历史最大播放位置**（`itemId → 看过的最远位置`）。
   ///
@@ -1151,7 +1168,7 @@ final workDetailProvider =
   // 提成非空局部变量：`work` 是可变局部（上面「跟着走到目标」那一段会重新赋值），
   // 而 Dart **不对被闭包捕获的可变局部变量做类型提升** —— 直接在闭包里用它
   // 会报 `unchecked_use_of_nullable_value`。
-  final owner = work;
+  var owner = work;
   final remainingNew = items
       .where((i) => owner.isNewSinceFollow(
             firstSeenAt: i.firstSeenAt,
@@ -1171,15 +1188,27 @@ final workDetailProvider =
     //    emitted`，而详情页正是靠那个 future 拿数据的（单测直接超时）。
     //    直接改手上这一份既省掉一次四查询，也不会把状态推回 loading ——
     //    值本来就已知，没必要再回库问一遍。
-    work = owner.copyWith(newItemCount: remainingNew);
+    owner = owner.copyWith(newItemCount: remainingNew);
   }
 
+  // 同一部剧的「版本分支」：同一父目录下的几个版本目录（`Season 1（DoVi)` /
+  // `Season 1（HDR）`）在详情页要能分开看，否则两套 E01…E19 叠成一格。
+  //
+  // ⚠️ 只用这一部作品的条目建索引：`itemsForWork` 已经把它与被折叠进来的
+  //    源作品的文件并在一起了，所以这里不需要再读全库。
+  final branchIndex = WorkBranchIndex.build(
+    items: items,
+    workKeyOf: (_) => owner.key,
+  );
+
   return WorkDetail(
-    work: work,
+    work: owner,
     items: items,
     mergedSources: merged,
     maxPositions: maxPositions,
     resumePositions: resumePositions,
+    branches: branchIndex.branchesOf(owner.key),
+    hasVersionConflict: branchIndex.hasVersionConflict(owner.key),
   );
 });
 

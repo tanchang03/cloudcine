@@ -238,6 +238,7 @@ class ProgressStore(
     @Synchronized
     fun recordLearnedSkip(
         workKey: String,
+        introStartMs: Long?,
         introEndMs: Long?,
         outroOffsetMs: Long?,
         samples: Int,
@@ -250,7 +251,9 @@ class ProgressStore(
             introEndMs = prev?.introEndMs,
             outroOffsetMs = prev?.outroOffsetMs,
             manualUpdatedAtSec = prev?.manualUpdatedAtSec ?: 0L,
-            // ⛔ 非正数一律当「没有」—— 0 秒的片头 / 片尾没有意义。
+            // ⛔ 起点**不做 `positive` 归一化**：0 是合法起点（片头就在开头）。
+            //    终点 / 片尾偏移才用「非正数当没有」。
+            learnedIntroStartMs = if (introEndMs == null) null else (introStartMs ?: 0L),
             learnedIntroEndMs = positive(introEndMs),
             learnedOutroOffsetMs = positive(outroOffsetMs),
             learnedSamples = samples.coerceAtLeast(0),

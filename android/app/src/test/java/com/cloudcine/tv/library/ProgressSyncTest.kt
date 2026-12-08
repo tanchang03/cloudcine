@@ -150,7 +150,11 @@ class ProgressSyncTest {
                     introEndMs = if (entry.hasManual) entry.introEndMs else have.introEndMs,
                     outroOffsetMs = if (entry.hasManual) entry.outroOffsetMs else have.outroOffsetMs,
                     learnedIntroStartMs = if (entry.hasLearned) {
-                        if (entry.learnedIntroEndMs == null) null else 0L
+                        if (entry.learnedIntroEndMs == null) {
+                            null
+                        } else {
+                            entry.learnedIntroStartMs ?: 0L
+                        }
                     } else {
                         have.learnedIntroStartMs
                     },
@@ -506,7 +510,7 @@ class ProgressSyncTest {
         val remote = remoteBook(
             "e1" to ProgressEntry(resumeMs = 100, maxMs = 100, playedAtSec = 100, updatedAtSec = 100),
         )
-        store.recordLearnedSkip("w1", introEndMs = 88_000, outroOffsetMs = 70_000, samples = 3)
+        store.recordLearnedSkip("w1", introStartMs = 0L, introEndMs = 88_000, outroOffsetMs = 70_000, samples = 3)
 
         val lib = FakeLibrary(listOf("e1"), knownWorks = listOf("w1"))
         var uploaded: ByteArray? = null
@@ -557,7 +561,7 @@ class ProgressSyncTest {
     @Test
     fun `学习结论回填进作品行，且学习起点写成 0`() {
         // 场景：电视上学出了结论 ⇒ 库行必须当场跟上，否则简介页读的是旧值。
-        store.recordLearnedSkip("w1", introEndMs = 88_000, outroOffsetMs = 70_000, samples = 3)
+        store.recordLearnedSkip("w1", introStartMs = 0L, introEndMs = 88_000, outroOffsetMs = 70_000, samples = 3)
 
         val lib = FakeLibrary(emptyList(), knownWorks = listOf("w1"))
         val out = sync(lib, download = { null }, upload = {}).syncSilently()
@@ -577,7 +581,7 @@ class ProgressSyncTest {
         // ⛔ 这是与进度三列最大的区别：那里 `null` 就是「没有可续的点」，可以照抄；
         //    这里「书里没有手标组」可能有两种意思 —— 「用户清除了」和「这台机器
         //    根本不知道」。照抄会把第二种变成静默清空。
-        store.recordLearnedSkip("w1", introEndMs = 88_000, outroOffsetMs = null, samples = 2)
+        store.recordLearnedSkip("w1", introStartMs = 0L, introEndMs = 88_000, outroOffsetMs = null, samples = 2)
 
         val lib = FakeLibrary(emptyList(), knownWorks = listOf("w1"))
         lib.skipProjection["w1"] = SkipProjection(
@@ -598,7 +602,7 @@ class ProgressSyncTest {
     @Test
     fun `backfill 把进度库里的学习结论贴回作品行（含恒为 0 的学习起点）`() {
         // 场景：刚恢复完一份老备份 ⇒ 库行里那份结论是旧的，而进度库里的才是新的。
-        store.recordLearnedSkip("w1", introEndMs = 88_000, outroOffsetMs = 70_000, samples = 3)
+        store.recordLearnedSkip("w1", introStartMs = 0L, introEndMs = 88_000, outroOffsetMs = 70_000, samples = 3)
 
         val lib = FakeLibrary(emptyList(), knownWorks = listOf("w1"))
         lib.skipProjection["w1"] = SkipProjection(learnedIntroEndMs = 60_000, learnedAtSec = 100)
@@ -620,7 +624,7 @@ class ProgressSyncTest {
 
     @Test
     fun `backfill 之后库行里那份「更旧的学习结论」不会把真源拉回去`() {
-        store.recordLearnedSkip("w1", introEndMs = 88_000, outroOffsetMs = null, samples = 2)
+        store.recordLearnedSkip("w1", introStartMs = 0L, introEndMs = 88_000, outroOffsetMs = null, samples = 2)
 
         val lib = FakeLibrary(emptyList(), knownWorks = listOf("w1"))
         // 恢复回来的旧备份：结论更浅、时刻更早。
@@ -637,7 +641,7 @@ class ProgressSyncTest {
 
     @Test
     fun `库里没有这部作品 → 片头标记不落地，也不新建作品行`() {
-        store.recordLearnedSkip("ghost", introEndMs = 88_000, outroOffsetMs = null, samples = 2)
+        store.recordLearnedSkip("ghost", introStartMs = 0L, introEndMs = 88_000, outroOffsetMs = null, samples = 2)
         val lib = FakeLibrary(emptyList()) // 这部作品已经被删掉了
 
         val out = sync(lib, download = { null }).syncSilently()

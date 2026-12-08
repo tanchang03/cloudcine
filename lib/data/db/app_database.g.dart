@@ -7389,6 +7389,15 @@ class $SkipSamplesTable extends SkipSamples
     type: DriftSqlType.int,
     requiredDuringInsert: true,
   );
+  static const VerificationMeta _fromMsMeta = const VerificationMeta('fromMs');
+  @override
+  late final GeneratedColumn<int> fromMs = GeneratedColumn<int>(
+    'from_ms',
+    aliasedName,
+    true,
+    type: DriftSqlType.int,
+    requiredDuringInsert: false,
+  );
   static const VerificationMeta _durationMsMeta = const VerificationMeta(
     'durationMs',
   );
@@ -7454,6 +7463,7 @@ class $SkipSamplesTable extends SkipSamples
     workKey,
     kind,
     anchorMs,
+    fromMs,
     durationMs,
     offsetMs,
     negative,
@@ -7508,6 +7518,12 @@ class $SkipSamplesTable extends SkipSamples
       );
     } else if (isInserting) {
       context.missing(_anchorMsMeta);
+    }
+    if (data.containsKey('from_ms')) {
+      context.handle(
+        _fromMsMeta,
+        fromMs.isAcceptableOrUnknown(data['from_ms']!, _fromMsMeta),
+      );
     }
     if (data.containsKey('duration_ms')) {
       context.handle(
@@ -7577,6 +7593,10 @@ class $SkipSamplesTable extends SkipSamples
             DriftSqlType.int,
             data['${effectivePrefix}anchor_ms'],
           )!,
+      fromMs: attachedDatabase.typeMapping.read(
+        DriftSqlType.int,
+        data['${effectivePrefix}from_ms'],
+      ),
       durationMs:
           attachedDatabase.typeMapping.read(
             DriftSqlType.int,
@@ -7632,9 +7652,26 @@ class SkipSampleRow extends DataClass implements Insertable<SkipSampleRow> {
 
   /// 落点（毫秒）。
   ///
-  ///   * 片头：用户从开头跳到的位置（`[0, anchor]` 即候选片头区间）；
+  ///   * 片头：用户跳到的位置（**片头终点**）；
   ///   * 片尾：用户「不想再看」的位置。
   final int anchorMs;
+
+  /// 这次跳转的**起点**（毫秒）。片头样本专用，片尾 / 旧数据为 `NULL`。
+  ///
+  /// ## ⛔ 为什么必须有它
+  ///
+  /// 旧模型假设「片头总在开头」，只存终点、起点写死 0。真实片源里大量片头
+  /// 在**冷开场之后**（实测《黑岛监狱》2:40–3:00）：只存终点的话，学出来
+  /// 的区间只能是 `[0, 3:00]`，自动跳过一次会连带丢掉两分多钟正片。
+  ///
+  /// `NULL` 的语义是「旧样本 / 片尾样本」：旧样本按 `0 → anchor` 解释，
+  /// 与写入它们时的行为一致（见 `SkipSample.from`）。
+  ///
+  /// ⚠️ 这一列**没有升 schema 版本**（仍是 v19）：它只增不改、旧端读到
+  ///    `NULL` 时行为与升级前完全一致，而升版本会让还没升级的电视直接拒绝
+  ///    PC 导出的一份更新版本备份。两端都靠「每次打开补缺列」自愈
+  ///    （PC `AppDatabase.beforeOpen` / TV `LibraryDb.ensureSchema`）。
+  final int? fromMs;
 
   /// 这次播放的总时长（毫秒）。片尾聚合必须用它换算偏移 ——
   /// 各集片长不同，绝对时间跨集不可比。
@@ -7664,6 +7701,7 @@ class SkipSampleRow extends DataClass implements Insertable<SkipSampleRow> {
     required this.workKey,
     required this.kind,
     required this.anchorMs,
+    this.fromMs,
     required this.durationMs,
     this.offsetMs,
     required this.negative,
@@ -7678,6 +7716,9 @@ class SkipSampleRow extends DataClass implements Insertable<SkipSampleRow> {
     map['work_key'] = Variable<String>(workKey);
     map['kind'] = Variable<String>(kind);
     map['anchor_ms'] = Variable<int>(anchorMs);
+    if (!nullToAbsent || fromMs != null) {
+      map['from_ms'] = Variable<int>(fromMs);
+    }
     map['duration_ms'] = Variable<int>(durationMs);
     if (!nullToAbsent || offsetMs != null) {
       map['offset_ms'] = Variable<int>(offsetMs);
@@ -7695,6 +7736,8 @@ class SkipSampleRow extends DataClass implements Insertable<SkipSampleRow> {
       workKey: Value(workKey),
       kind: Value(kind),
       anchorMs: Value(anchorMs),
+      fromMs:
+          fromMs == null && nullToAbsent ? const Value.absent() : Value(fromMs),
       durationMs: Value(durationMs),
       offsetMs:
           offsetMs == null && nullToAbsent
@@ -7717,6 +7760,7 @@ class SkipSampleRow extends DataClass implements Insertable<SkipSampleRow> {
       workKey: serializer.fromJson<String>(json['workKey']),
       kind: serializer.fromJson<String>(json['kind']),
       anchorMs: serializer.fromJson<int>(json['anchorMs']),
+      fromMs: serializer.fromJson<int?>(json['fromMs']),
       durationMs: serializer.fromJson<int>(json['durationMs']),
       offsetMs: serializer.fromJson<int?>(json['offsetMs']),
       negative: serializer.fromJson<bool>(json['negative']),
@@ -7733,6 +7777,7 @@ class SkipSampleRow extends DataClass implements Insertable<SkipSampleRow> {
       'workKey': serializer.toJson<String>(workKey),
       'kind': serializer.toJson<String>(kind),
       'anchorMs': serializer.toJson<int>(anchorMs),
+      'fromMs': serializer.toJson<int?>(fromMs),
       'durationMs': serializer.toJson<int>(durationMs),
       'offsetMs': serializer.toJson<int?>(offsetMs),
       'negative': serializer.toJson<bool>(negative),
@@ -7747,6 +7792,7 @@ class SkipSampleRow extends DataClass implements Insertable<SkipSampleRow> {
     String? workKey,
     String? kind,
     int? anchorMs,
+    Value<int?> fromMs = const Value.absent(),
     int? durationMs,
     Value<int?> offsetMs = const Value.absent(),
     bool? negative,
@@ -7758,6 +7804,7 @@ class SkipSampleRow extends DataClass implements Insertable<SkipSampleRow> {
     workKey: workKey ?? this.workKey,
     kind: kind ?? this.kind,
     anchorMs: anchorMs ?? this.anchorMs,
+    fromMs: fromMs.present ? fromMs.value : this.fromMs,
     durationMs: durationMs ?? this.durationMs,
     offsetMs: offsetMs.present ? offsetMs.value : this.offsetMs,
     negative: negative ?? this.negative,
@@ -7771,6 +7818,7 @@ class SkipSampleRow extends DataClass implements Insertable<SkipSampleRow> {
       workKey: data.workKey.present ? data.workKey.value : this.workKey,
       kind: data.kind.present ? data.kind.value : this.kind,
       anchorMs: data.anchorMs.present ? data.anchorMs.value : this.anchorMs,
+      fromMs: data.fromMs.present ? data.fromMs.value : this.fromMs,
       durationMs:
           data.durationMs.present ? data.durationMs.value : this.durationMs,
       offsetMs: data.offsetMs.present ? data.offsetMs.value : this.offsetMs,
@@ -7788,6 +7836,7 @@ class SkipSampleRow extends DataClass implements Insertable<SkipSampleRow> {
           ..write('workKey: $workKey, ')
           ..write('kind: $kind, ')
           ..write('anchorMs: $anchorMs, ')
+          ..write('fromMs: $fromMs, ')
           ..write('durationMs: $durationMs, ')
           ..write('offsetMs: $offsetMs, ')
           ..write('negative: $negative, ')
@@ -7804,6 +7853,7 @@ class SkipSampleRow extends DataClass implements Insertable<SkipSampleRow> {
     workKey,
     kind,
     anchorMs,
+    fromMs,
     durationMs,
     offsetMs,
     negative,
@@ -7819,6 +7869,7 @@ class SkipSampleRow extends DataClass implements Insertable<SkipSampleRow> {
           other.workKey == this.workKey &&
           other.kind == this.kind &&
           other.anchorMs == this.anchorMs &&
+          other.fromMs == this.fromMs &&
           other.durationMs == this.durationMs &&
           other.offsetMs == this.offsetMs &&
           other.negative == this.negative &&
@@ -7832,6 +7883,7 @@ class SkipSamplesCompanion extends UpdateCompanion<SkipSampleRow> {
   final Value<String> workKey;
   final Value<String> kind;
   final Value<int> anchorMs;
+  final Value<int?> fromMs;
   final Value<int> durationMs;
   final Value<int?> offsetMs;
   final Value<bool> negative;
@@ -7844,6 +7896,7 @@ class SkipSamplesCompanion extends UpdateCompanion<SkipSampleRow> {
     this.workKey = const Value.absent(),
     this.kind = const Value.absent(),
     this.anchorMs = const Value.absent(),
+    this.fromMs = const Value.absent(),
     this.durationMs = const Value.absent(),
     this.offsetMs = const Value.absent(),
     this.negative = const Value.absent(),
@@ -7857,6 +7910,7 @@ class SkipSamplesCompanion extends UpdateCompanion<SkipSampleRow> {
     required String workKey,
     required String kind,
     required int anchorMs,
+    this.fromMs = const Value.absent(),
     required int durationMs,
     this.offsetMs = const Value.absent(),
     this.negative = const Value.absent(),
@@ -7876,6 +7930,7 @@ class SkipSamplesCompanion extends UpdateCompanion<SkipSampleRow> {
     Expression<String>? workKey,
     Expression<String>? kind,
     Expression<int>? anchorMs,
+    Expression<int>? fromMs,
     Expression<int>? durationMs,
     Expression<int>? offsetMs,
     Expression<bool>? negative,
@@ -7889,6 +7944,7 @@ class SkipSamplesCompanion extends UpdateCompanion<SkipSampleRow> {
       if (workKey != null) 'work_key': workKey,
       if (kind != null) 'kind': kind,
       if (anchorMs != null) 'anchor_ms': anchorMs,
+      if (fromMs != null) 'from_ms': fromMs,
       if (durationMs != null) 'duration_ms': durationMs,
       if (offsetMs != null) 'offset_ms': offsetMs,
       if (negative != null) 'negative': negative,
@@ -7904,6 +7960,7 @@ class SkipSamplesCompanion extends UpdateCompanion<SkipSampleRow> {
     Value<String>? workKey,
     Value<String>? kind,
     Value<int>? anchorMs,
+    Value<int?>? fromMs,
     Value<int>? durationMs,
     Value<int?>? offsetMs,
     Value<bool>? negative,
@@ -7917,6 +7974,7 @@ class SkipSamplesCompanion extends UpdateCompanion<SkipSampleRow> {
       workKey: workKey ?? this.workKey,
       kind: kind ?? this.kind,
       anchorMs: anchorMs ?? this.anchorMs,
+      fromMs: fromMs ?? this.fromMs,
       durationMs: durationMs ?? this.durationMs,
       offsetMs: offsetMs ?? this.offsetMs,
       negative: negative ?? this.negative,
@@ -7943,6 +8001,9 @@ class SkipSamplesCompanion extends UpdateCompanion<SkipSampleRow> {
     }
     if (anchorMs.present) {
       map['anchor_ms'] = Variable<int>(anchorMs.value);
+    }
+    if (fromMs.present) {
+      map['from_ms'] = Variable<int>(fromMs.value);
     }
     if (durationMs.present) {
       map['duration_ms'] = Variable<int>(durationMs.value);
@@ -7973,6 +8034,7 @@ class SkipSamplesCompanion extends UpdateCompanion<SkipSampleRow> {
           ..write('workKey: $workKey, ')
           ..write('kind: $kind, ')
           ..write('anchorMs: $anchorMs, ')
+          ..write('fromMs: $fromMs, ')
           ..write('durationMs: $durationMs, ')
           ..write('offsetMs: $offsetMs, ')
           ..write('negative: $negative, ')
@@ -11204,6 +11266,7 @@ typedef $$SkipSamplesTableCreateCompanionBuilder =
       required String workKey,
       required String kind,
       required int anchorMs,
+      Value<int?> fromMs,
       required int durationMs,
       Value<int?> offsetMs,
       Value<bool> negative,
@@ -11218,6 +11281,7 @@ typedef $$SkipSamplesTableUpdateCompanionBuilder =
       Value<String> workKey,
       Value<String> kind,
       Value<int> anchorMs,
+      Value<int?> fromMs,
       Value<int> durationMs,
       Value<int?> offsetMs,
       Value<bool> negative,
@@ -11257,6 +11321,11 @@ class $$SkipSamplesTableFilterComposer
 
   ColumnFilters<int> get anchorMs => $composableBuilder(
     column: $table.anchorMs,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<int> get fromMs => $composableBuilder(
+    column: $table.fromMs,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -11320,6 +11389,11 @@ class $$SkipSamplesTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<int> get fromMs => $composableBuilder(
+    column: $table.fromMs,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<int> get durationMs => $composableBuilder(
     column: $table.durationMs,
     builder: (column) => ColumnOrderings(column),
@@ -11369,6 +11443,9 @@ class $$SkipSamplesTableAnnotationComposer
 
   GeneratedColumn<int> get anchorMs =>
       $composableBuilder(column: $table.anchorMs, builder: (column) => column);
+
+  GeneratedColumn<int> get fromMs =>
+      $composableBuilder(column: $table.fromMs, builder: (column) => column);
 
   GeneratedColumn<int> get durationMs => $composableBuilder(
     column: $table.durationMs,
@@ -11425,6 +11502,7 @@ class $$SkipSamplesTableTableManager
                 Value<String> workKey = const Value.absent(),
                 Value<String> kind = const Value.absent(),
                 Value<int> anchorMs = const Value.absent(),
+                Value<int?> fromMs = const Value.absent(),
                 Value<int> durationMs = const Value.absent(),
                 Value<int?> offsetMs = const Value.absent(),
                 Value<bool> negative = const Value.absent(),
@@ -11437,6 +11515,7 @@ class $$SkipSamplesTableTableManager
                 workKey: workKey,
                 kind: kind,
                 anchorMs: anchorMs,
+                fromMs: fromMs,
                 durationMs: durationMs,
                 offsetMs: offsetMs,
                 negative: negative,
@@ -11451,6 +11530,7 @@ class $$SkipSamplesTableTableManager
                 required String workKey,
                 required String kind,
                 required int anchorMs,
+                Value<int?> fromMs = const Value.absent(),
                 required int durationMs,
                 Value<int?> offsetMs = const Value.absent(),
                 Value<bool> negative = const Value.absent(),
@@ -11463,6 +11543,7 @@ class $$SkipSamplesTableTableManager
                 workKey: workKey,
                 kind: kind,
                 anchorMs: anchorMs,
+                fromMs: fromMs,
                 durationMs: durationMs,
                 offsetMs: offsetMs,
                 negative: negative,
