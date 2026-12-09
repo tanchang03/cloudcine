@@ -19,4 +19,4 @@
 /// tag 是 v0.1.6 时设置页还写着 0.1.0，pubspec 是 0.1.1、Android 是 0.1.1
 /// —— 同一个版本在三个地方三个样。现在四个落点（本文件、pubspec、
 /// Android versionName/versionCode）由同一个脚本守。
-const String kAppVersion = '0.1.20';
+const String kAppVersion = '0.1.21';
