@@ -9,6 +9,7 @@ import '../providers/auth_providers.dart';
 import '../providers/download_providers.dart';
 import '../providers/follow_providers.dart';
 import '../providers/settings_providers.dart';
+import '../providers/update_providers.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_logo.dart';
 import '../widgets/tv_affordance.dart';
@@ -435,6 +436,12 @@ const List<({IconData icon, String label, String path})> _navItems = [
 /// 下载数」，一个看起来像数据错了的界面 bug。
 const int _downloadsIndex = 3;
 
+/// 设置那一项在 `_navItems` 里的下标。
+///
+/// 在线升级发现新版时，这一项右上角点一个小圆点 —— 静默检查不弹窗，
+/// 但总得让用户看见「有个东西要处理」，否则他永远不会打开设置页。
+const int _settingsIndex = 4;
+
 /// 顶栏那一行账号摘要：**已连接了几家网盘**。
 ///
 /// ⛔ 不要写成某一个账号名。多家同时在线时，显示一个名字会让用户以为
@@ -466,6 +473,9 @@ class _TopBar extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final downloading = ref.watch(downloadActiveCountProvider);
     final auth = ref.watch(authControllerProvider).valueOrNull;
+    final hasUpdate = ref.watch(
+      updateControllerProvider.select((s) => s.hasUpdate),
+    );
 
     return SizedBox(
       height: AppTheme.tvTopBarHeight,
@@ -481,6 +491,7 @@ class _TopBar extends ConsumerWidget {
               label: _navItems[i].label,
               selected: shell.currentIndex == i,
               badge: i == _downloadsIndex ? downloading : null,
+              dot: i == _settingsIndex && hasUpdate,
               onTap: () => shell.goBranch(
                 i,
                 initialLocation: i == shell.currentIndex,
@@ -518,6 +529,7 @@ class _TopNavTab extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.badge,
+    this.dot = false,
   });
 
   final IconData icon;
@@ -525,6 +537,9 @@ class _TopNavTab extends StatelessWidget {
   final bool selected;
   final VoidCallback onTap;
   final int? badge;
+
+  /// 只点一个小圆点（不写数字）。在线升级有新版本时挂在「设置」上。
+  final bool dot;
 
   @override
   Widget build(BuildContext context) {
@@ -555,6 +570,17 @@ class _TopNavTab extends StatelessWidget {
                   color: selected ? Colors.white : AppTheme.muted,
                 ),
               ),
+              if (dot && count == 0) ...[
+                const SizedBox(width: 6),
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    color: selected ? Colors.white : AppTheme.accent,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ],
               if (count > 0) ...[
                 const SizedBox(width: 7),
                 Container(
@@ -605,6 +631,9 @@ class _Sidebar extends ConsumerWidget {
     // 角标的意义是「有东西正在动」，把用户早就放弃的任务也算进去的话，
     // 它会永远挂着，点进去却发现什么都没在下。
     final downloading = ref.watch(downloadActiveCountProvider);
+    final hasUpdate = ref.watch(
+      updateControllerProvider.select((s) => s.hasUpdate),
+    );
 
     return SizedBox(
       // 桌面侧栏固定 196（鼠标场景）。TV 走顶栏，不再进这一支；
@@ -644,6 +673,7 @@ class _Sidebar extends ConsumerWidget {
               label: _navItems[i].label,
               selected: shell.currentIndex == i,
               badge: i == _downloadsIndex ? downloading : null,
+              dot: i == _settingsIndex && hasUpdate,
               onTap: () => shell.goBranch(
                 i,
                 // 点已选中的项 = 「回到这个入口的根」，与大多数桌面应用一致。
@@ -687,12 +717,16 @@ class _NavTile extends StatelessWidget {
     required this.selected,
     required this.onTap,
     this.badge,
+    this.dot = false,
   });
 
   final IconData icon;
   final String label;
   final bool selected;
   final VoidCallback onTap;
+
+  /// 只点一个小圆点（不写数字）。在线升级有新版本时挂在「设置」上。
+  final bool dot;
 
   /// 右上角的数字角标。`null` 或 `0` 时不画。
   ///
@@ -747,6 +781,17 @@ class _NavTile extends StatelessWidget {
                     color: color,
                   ),
                 ),
+                if (dot && count == 0) ...[
+                  const SizedBox(width: 6),
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: const BoxDecoration(
+                      color: AppTheme.accent,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ],
                 if (count > 0) ...[
                   const Spacer(),
                   Container(

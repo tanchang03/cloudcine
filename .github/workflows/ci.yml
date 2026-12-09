@@ -66,6 +66,22 @@ jobs:
       - name: 单元测试
         run: flutter test --reporter expanded
 
+      # 升级清单的生成脚本只在 release job 里跑的话，语法错 / 平台漏判要等到
+      # 打 tag 那一刻才发现 —— 而那时 tag 已经收不回来了。这里用三个假产物
+      # 跑一遍真实脚本，提前到每次推 main。
+      - name: 校验在线升级清单脚本
+        run: |
+          python3 -m py_compile tool/update_manifest.py
+          TMP="$(mktemp -d)"
+          : > "$TMP/cloudcine-0.1.20-macos.dmg"
+          : > "$TMP/cloudcine-0.1.20-windows-x64.msi"
+          : > "$TMP/cloudcine-0.1.20-b120-android.apk"
+          python3 tool/update_manifest.py \
+            --dist "$TMP" --version 0.1.20 --tag v0.1.20 \
+            --repo tanchang03/cloudcine --out "$TMP/latest.json"
+          grep -q '"platform": "android"' "$TMP/latest.json"
+          grep -q '"version": "0.1.20"' "$TMP/latest.json"
+
       # 授权文件一旦分叉，就会出现「debug 能播、release 不能播」这类
       # 只在打包后才暴露的问题。这一步单独把结论打成摘要，方便一眼看到。
       #

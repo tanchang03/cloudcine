@@ -331,6 +331,18 @@ class SettingKeys {
   /// 一律退回默认。在这里再写一遍 `== '...'` 只会多出一处会漂移的默认值真源。
   static const String followAutoCheck = 'follow_auto_check';
 
+  /// 上次**成功**检查在线升级的时间（ISO8601）。
+  ///
+  /// 用来做「启动时静默检查、24 小时内不重复」的节流。只记成功 —— 网络
+  /// 不通时记时间会让用户在一次断网启动之后，接下来一整天都不再检查。
+  static const String updateLastCheckAt = 'update_last_check_at';
+
+  /// 用户点了「跳过此版本」的版本号（如 `0.1.20`）。
+  ///
+  /// 只影响**静默检查**：用户之后在设置页手动点「检查更新」时，仍然会看到
+  /// 这个版本 —— 否则「跳过」会变成「永远收不到」，而用户找不到撤销入口。
+  static const String updateSkippedVersion = 'update_skipped_version';
+
   /// ⚠️ 这里**曾经**有一个 `activeDrive = 'active_drive'`（「当前生效的
   /// 网盘」），2026-10-08 随「多家网盘同时在线」改造删掉了。
   ///

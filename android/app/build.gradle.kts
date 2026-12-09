@@ -228,6 +228,13 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
 
+    // 在线升级的 FileProvider（把 cacheDir 里的 APK 以 content:// 交给安装器）。
+    // ⛔ 必须**显式**声明：media3 虽然依赖了 androidx.core，但那是 `implementation`
+    //    （不出现在本模块的编译类路径上），直接 import FileProvider 会
+    //    `Unresolved reference: content`。版本钉 1.8.0 —— 与 media3 传递进来的
+    //    那个版本一致，本机 Gradle 缓存里已有，不引入新的下载。
+    implementation("androidx.core:core:1.8.0")
+
     // 二维码（扫码登录用）。**纯 Java jar**，不引任何 Android 组件。
     // ⛔ 不自己写 QR 编码器：掩码/纠错级别选错时**不报错**，只是「有些手机
     //    扫不出来」，在电视上排查一次要十分钟。

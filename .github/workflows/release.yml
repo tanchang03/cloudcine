@@ -495,15 +495,58 @@ jobs:
             exit 1
           fi
 
+      # ── 在线升级清单 ────────────────────────────────────────────────────
+      #
+      # 应用端请求的是 `releases/latest/download/latest.json`（见
+      # `lib/data/update/update_client.dart` 与 `UpdateCenter.MANIFEST_URL`）。
+      # 清单里的版本号 / 包名 / sha256 **全部从 dist 里的真实产物算出** ——
+      # 不是手写。手写版本号正是 2026-10-11「Release 标题 v0.1.6、下载到的
+      # 却是 0.1.1」那次事故的成因。
+      #
+      # ⛔ 必须在 `gh release create` **之前**生成：它要作为资产一起上传，
+      #    否则 `releases/latest/download/latest.json` 会 404。
+      - name: 生成在线升级清单 latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.version-guard.outputs.version }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+
+          # 用 GitHub 的自动生成说明作为 Release 正文，同时写进清单的 notes，
+          # 这样应用内「更新说明」与 Release 页一致。生成失败就退回仓库里的
+          # 安装说明（至少不是空字符串）。
+          if gh api --method POST \
+               "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+               -f tag_name="$TAG" --jq .body > "$NOTES_FILE" 2>/dev/null \
+             && [ -s "$NOTES_FILE" ]; then
+            echo "已使用 GitHub 自动生成的 Release 说明"
+          else
+            echo "::warning::generate-notes 失败，退回 .github/release-notes.md"
+            cp .github/release-notes.md "$NOTES_FILE"
+          fi
+
+          python3 tool/update_manifest.py \
+            --dist dist \
+            --version "$VERSION" \
+            --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --notes-file "$NOTES_FILE" \
+            --out dist/latest.json
+
+          echo "清单内容："
+          cat dist/latest.json
+
       - name: 发布到 Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # 安装指引放在自动生成的更新日志**之前**。
-          NOTES="$(cat .github/release-notes.md)"
+          # 正文用上一步生成 / 兜底的那份，与 latest.json 里的 notes 同源。
+          # ⛔ 不再传 --generate-notes：它会在 create 时**再生成一份**，
+          #    于是 Release 页与清单里的说明可能不一致。
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
           gh release create "${GITHUB_REF_NAME}" \
             --title "云影 CloudCine ${GITHUB_REF_NAME}" \
-            --notes "$NOTES" \
-            --generate-notes \
+            --notes-file "$NOTES_FILE" \
             dist/*
 

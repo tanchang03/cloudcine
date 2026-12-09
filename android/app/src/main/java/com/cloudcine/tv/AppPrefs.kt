@@ -71,6 +71,40 @@ class AppPrefs(context: Context) {
         get() = AudioEffect.parse(sp.getString(KEY_AUDIO_EFFECT, null))
         set(v) = sp.edit().putString(KEY_AUDIO_EFFECT, v.id).apply()
 
+    // ------------------------------------------------------------------
+    // 在线升级
+    // ------------------------------------------------------------------
+
+    /**
+     * 上次**成功**检查在线升级的时间（毫秒时间戳）。
+     *
+     * 用来做「启动时静默检查、24 小时内不重复」的节流。只记成功 ——
+     * 断网时也记的话，用户一次断网启动就会让接下来一整天都不再检查。
+     */
+    var updateLastCheckAt: Long
+        get() = sp.getLong(KEY_UPDATE_LAST_CHECK_AT, 0L)
+        set(v) = sp.edit().putLong(KEY_UPDATE_LAST_CHECK_AT, v).apply()
+
+    /**
+     * 静默检查发现、但用户还没处理的新版本号（如 `0.1.20`）。
+     *
+     * 菜单里据此把「检查更新」显示成「检查更新（发现 x.y.z）」——
+     * 静默检查**不弹窗**，但也不能让用户完全看不见。
+     */
+    var updatePendingVersion: String?
+        get() = sp.getString(KEY_UPDATE_PENDING_VERSION, null)
+        set(v) = sp.edit().putString(KEY_UPDATE_PENDING_VERSION, v).apply()
+
+    /**
+     * 用户点了「跳过此版本」的版本号。
+     *
+     * 只影响**静默检查**：手动进升级页时仍然会看到它 —— 否则「跳过」会变成
+     * 「永远收不到」，而用户找不到撤销入口。
+     */
+    var updateSkippedVersion: String?
+        get() = sp.getString(KEY_UPDATE_SKIPPED_VERSION, null)
+        set(v) = sp.edit().putString(KEY_UPDATE_SKIPPED_VERSION, v).apply()
+
     companion object {
         /** 8 条是实测过的稳态点（见 [parallelConnections] 注释）。 */
         const val DEFAULT_PARALLEL_CONNECTIONS = 8
@@ -82,5 +116,8 @@ class AppPrefs(context: Context) {
         private const val KEY_SHOW_CLOCK = "show_clock"
         private const val KEY_PARALLEL_CONNECTIONS = "parallel_connections"
         private const val KEY_AUDIO_EFFECT = "audio_effect"
+        private const val KEY_UPDATE_LAST_CHECK_AT = "update_last_check_at"
+        private const val KEY_UPDATE_PENDING_VERSION = "update_pending_version"
+        private const val KEY_UPDATE_SKIPPED_VERSION = "update_skipped_version"
     }
 }

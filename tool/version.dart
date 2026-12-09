@@ -6,7 +6,7 @@
 //   | 落点                                        | 谁在用                        |
 //   |---------------------------------------------|-------------------------------|
 //   | `pubspec.yaml` 的 `version: x.y.z+build`    | PC 端一切（见下）             |
-//   | `lib/ui/pages/settings_page.dart` `_kAppVersion` | 设置页「关于」里给用户看的 |
+//   | `lib/core/app_version.dart` `kAppVersion`       | 设置页显示 + 在线升级比大小 |
 //   | `android/app/build.gradle.kts` versionName  | APK 的版本名 + 产物文件名     |
 //   | `android/app/build.gradle.kts` versionCode  | Android 覆盖安装的判据        |
 //
@@ -17,7 +17,7 @@
 //
 // 真正会漂的是另外三处（都是手写字面量）。2026-10-11 实测到的漂移：
 //
-//     tag v0.1.6  ·  pubspec 0.1.1+2  ·  settings_page 0.1.0  ·  android 0.1.1
+//     tag v0.1.6  ·  pubspec 0.1.1+2  ·  设置页 0.1.0  ·  android 0.1.1
 //
 // 后果是同一个 Release 页上，标题写着 `v0.1.6`，下载的文件却叫
 // `cloudcine-0.1.1-macos.dmg`，装进手机的应用内「关于」又显示 `0.1.0` ——
@@ -63,14 +63,14 @@
 
 import 'dart:io';
 
-/// 版本号的三个落点，路径都相对仓库根。
+/// 版本号的落点，路径都相对仓库根。
 const String pubspecPath = 'pubspec.yaml';
-const String settingsPath = 'lib/ui/pages/settings_page.dart';
+const String appVersionPath = 'lib/core/app_version.dart';
 const String gradlePath = 'android/app/build.gradle.kts';
 
 final RegExp _pubspecVersionRe =
     RegExp(r'^version:[ \t]*(\S+)[ \t]*$', multiLine: true);
-final RegExp _appVersionRe = RegExp(r"_kAppVersion[ \t]*=[ \t]*'([^']*)'");
+final RegExp _appVersionRe = RegExp(r"kAppVersion[ \t]*=[ \t]*'([^']*)'");
 final RegExp _gradleNameRe = RegExp(r'versionName[ \t]*=[ \t]*"([^"]*)"');
 final RegExp _gradleCodeRe = RegExp(r'versionCode[ \t]*=[ \t]*(\d+)');
 final RegExp _versionTagRe = RegExp(r'^(?:refs/tags/)?v?(\d+\.\d+\.\d+)$');
@@ -150,7 +150,7 @@ VersionSnapshot readSnapshot(Directory root) {
     build = int.tryParse(pubspecRaw.split('+').last);
   }
 
-  final appRaw = _appVersionRe.firstMatch(read(settingsPath))?.group(1);
+  final appRaw = _appVersionRe.firstMatch(read(appVersionPath))?.group(1);
   final gradleNameRaw = _gradleNameRe.firstMatch(read(gradlePath))?.group(1);
   final gradleCodeRaw = _gradleCodeRe.firstMatch(read(gradlePath))?.group(1);
 
@@ -187,7 +187,7 @@ List<String> checkVersionConsistency({String? tag}) {
 
   if (s.appVersion != version) {
     problems.add(
-      '设置页显示版本号不一致：$settingsPath 里 _kAppVersion = '
+      '应用版本号不一致：$appVersionPath 里 kAppVersion = '
       "'${s.appVersion}'，pubspec.yaml 是 '$version'",
     );
   }
@@ -239,16 +239,16 @@ List<String> syncVersions() {
   final code = versionCodeFor(version);
   final changes = <String>[];
 
-  // 1. 设置页「关于」里显示的版本
-  final settingsFile = File('${root.path}/$settingsPath');
-  final settingsSrc = settingsFile.readAsStringSync();
-  final newSettings = settingsSrc.replaceFirstMapped(
+  // 1. 应用版本号（设置页显示 + 在线升级比大小）
+  final appVersionFile = File('${root.path}/$appVersionPath');
+  final appVersionSrc = appVersionFile.readAsStringSync();
+  final newAppVersion = appVersionSrc.replaceFirstMapped(
     _appVersionRe,
-    (m) => "_kAppVersion = '$version'",
+    (m) => "kAppVersion = '$version'",
   );
-  if (newSettings != settingsSrc) {
-    settingsFile.writeAsStringSync(newSettings);
-    changes.add("$settingsPath: _kAppVersion → '$version'");
+  if (newAppVersion != appVersionSrc) {
+    appVersionFile.writeAsStringSync(newAppVersion);
+    changes.add("$appVersionPath: kAppVersion → '$version'");
   }
 
   // 2. Android 的 versionName / versionCode
@@ -344,7 +344,7 @@ void main(List<String> args) {
       final s = readSnapshot(root);
       stdout.writeln('版本号现状：');
       stdout.writeln('  pubspec.yaml          ${s.pubspecFull}');
-      stdout.writeln('  设置页「关于」        ${s.appVersion}');
+      stdout.writeln('  应用版本号            ${s.appVersion}');
       stdout.writeln('  Android versionName   ${s.gradleName}');
       stdout.writeln('  Android versionCode   ${s.gradleCode}');
       final tagVersion = parseTagVersion(tag);

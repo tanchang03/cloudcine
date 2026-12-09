@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:url_launcher/url_launcher.dart';
 
+import '../../core/app_version.dart';
 import '../../data/remote/subtitle/opensubtitles_client.dart';
 import '../../data/scrape/douban_client.dart';
 import '../../data/scrape/tmdb_client.dart';
@@ -20,26 +22,12 @@ import '../providers/auth_providers.dart';
 import '../providers/library_providers.dart';
 import '../providers/library_refresh_providers.dart';
 import '../providers/settings_providers.dart';
+import '../providers/update_providers.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_logo.dart';
 import '../widgets/common_widgets.dart';
 import '../widgets/tv_adjust_slider.dart';
 import '../widgets/tv_text_field.dart';
-
-/// 版本号。
-///
-/// ⛔⛔ **不要手改这个字面量** —— 它是 `pubspec.yaml` 的 `version:` 的派生值，
-/// 由 `tool/version.dart` 写入（`dart tool/version.dart` 同步 /
-/// `--check` 校验）。CI 的 `version-guard` job 与
-/// `test/core/version_consistency_test.dart` 都会在漂移时直接失败。
-///
-/// 历史教训（2026-10-11）：tag 是 v0.1.6 时这里还写着 0.1.0，
-/// pubspec 是 0.1.1、Android 是 0.1.1 —— 同一个版本在三个地方三个样。
-///
-/// 没有引入 `package_info_plus`：它为了一个字符串拖进来一条平台通道，
-/// 而这条通道在单元测试里必须被 mock 掉。多一处 mock 就多一处
-/// 「测试里是好的、真机上是空的」。
-const String _kAppVersion = '0.1.19';
 
 /// 设置页。
 class SettingsPage extends ConsumerStatefulWidget {
@@ -1705,9 +1693,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const KeyValueRow(label: '应用', value: AppLogo.appName),
-          const KeyValueRow(label: '版本', value: _kAppVersion),
+          const KeyValueRow(label: '版本', value: kAppVersion),
           const KeyValueRow(label: '播放后端', value: 'mpv（media_kit）'),
           const KeyValueRow(label: '对接网盘', value: '夸克网盘（PC 自用接口）'),
+          const SizedBox(height: 10),
+          const _UpdatePanel(),
           const SizedBox(height: 10),
           OutlinedButton.icon(
             onPressed: () => context.push('/diagnostics'),
@@ -1723,6 +1713,169 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 // ---------------------------------------------------------------------------
 // 小组件
 // ---------------------------------------------------------------------------
+
+/// 「关于」里的在线升级区。
+///
+/// 做成独立 widget 而不是 `_aboutSection` 里的几行：它要 watch 升级状态机，
+/// 而 `_aboutSection` 在每次设置变化时都会重建 —— 把 watch 收在这里，
+/// 改音量之类的无关设置不会顺带重算升级 UI。
+class _UpdatePanel extends ConsumerWidget {
+  const _UpdatePanel();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final s = ref.watch(updateControllerProvider);
+    final ctrl = ref.read(updateControllerProvider.notifier);
+    final update = s.update;
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: AppTheme.panel2,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: s.hasUpdate
+              ? AppTheme.accent.withValues(alpha: 0.55)
+              : AppTheme.line,
+          width: 0.8,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                s.hasUpdate
+                    ? Icons.new_releases_rounded
+                    : Icons.system_update_rounded,
+                size: 15,
+                color: s.hasUpdate ? AppTheme.accent : AppTheme.muted,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  s.hasUpdate ? '发现新版本 ${update!.version}' : '在线升级',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: s.hasUpdate ? AppTheme.accent : AppTheme.text,
+                  ),
+                ),
+              ),
+              if (s.phase == UpdatePhase.checking)
+                const SizedBox(
+                  width: 12,
+                  height: 12,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.6,
+                    color: AppTheme.accent,
+                  ),
+                ),
+            ],
+          ),
+          if (s.phase == UpdatePhase.downloading) ...[
+            const SizedBox(height: 8),
+            LinearProgressIndicator(
+              value: s.progress,
+              minHeight: 4,
+              backgroundColor: AppTheme.line,
+              color: AppTheme.accent,
+            ),
+            const SizedBox(height: 5),
+            Text(
+              s.progress == null
+                  ? '正在下载…'
+                  : '正在下载… ${(s.progress! * 100).toStringAsFixed(0)}%',
+              style: const TextStyle(fontSize: 11, color: AppTheme.muted),
+            ),
+          ],
+          if (s.message.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              s.message,
+              style: TextStyle(
+                fontSize: 11,
+                height: 1.6,
+                color: s.phase == UpdatePhase.error
+                    ? AppTheme.danger
+                    : AppTheme.muted,
+              ),
+            ),
+          ],
+          if (update != null &&
+              update.notes.isNotEmpty &&
+              s.phase == UpdatePhase.available) ...[
+            const SizedBox(height: 8),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(9),
+              decoration: BoxDecoration(
+                color: AppTheme.panel,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                update.notes,
+                maxLines: 6,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 11,
+                  height: 1.65,
+                  color: AppTheme.muted,
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (s.phase == UpdatePhase.idle ||
+                  s.phase == UpdatePhase.upToDate ||
+                  s.phase == UpdatePhase.error ||
+                  s.phase == UpdatePhase.ready)
+                OutlinedButton.icon(
+                  onPressed: s.busy ? null : () => ctrl.check(),
+                  icon: const Icon(Icons.refresh_rounded, size: 15),
+                  label: Text(
+                    s.phase == UpdatePhase.error
+                        ? '重试'
+                        : s.phase == UpdatePhase.upToDate
+                            ? '再检查一次'
+                            : '检查更新',
+                  ),
+                ),
+              if (s.phase == UpdatePhase.available) ...[
+                FilledButton.icon(
+                  onPressed: () => ctrl.downloadAndInstall(),
+                  icon: const Icon(Icons.download_rounded, size: 15),
+                  label: const Text('下载并安装'),
+                ),
+                TextButton(
+                  onPressed: () => ctrl.skipCurrent(),
+                  child: const Text('跳过此版本'),
+                ),
+              ],
+              if (update != null &&
+                  update.releaseUrl.isNotEmpty &&
+                  s.phase != UpdatePhase.downloading)
+                TextButton.icon(
+                  onPressed: () => launchUrl(
+                    Uri.parse(update.releaseUrl),
+                    mode: LaunchMode.externalApplication,
+                  ),
+                  icon: const Icon(Icons.open_in_new_rounded, size: 14),
+                  label: const Text('更新说明'),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
 
 class _AccountCard extends StatelessWidget {
   const _AccountCard({

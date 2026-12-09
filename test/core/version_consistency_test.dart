@@ -10,7 +10,7 @@ import '../../tool/version.dart' as version;
 ///
 /// ⛔ 判定逻辑本身在 `tool/version.dart` 里，只有一份。本文件不解析任何文件。
 void main() {
-  test('pubspec / 设置页「关于」/ Android 三处版本号必须一致', () {
+  test('pubspec / 应用版本号 / Android 三处版本号必须一致', () {
     final problems = version.checkVersionConsistency();
 
     expect(
@@ -20,7 +20,7 @@ void main() {
           '修法：**只改 pubspec.yaml 的 `version:`**，然后跑 '
           '`dart tool/version.dart` 同步其余两处。\n'
           '（手改另外两处是 2026-10-11 那次事故的成因：tag v0.1.6 / '
-          'pubspec 0.1.1 / 设置页 0.1.0 / Android 0.1.1）',
+          'pubspec 0.1.1 / 应用版本号 0.1.0 / Android 0.1.1）',
     );
   });
 

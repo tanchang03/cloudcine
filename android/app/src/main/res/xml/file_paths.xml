@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FileProvider 的可见路径白名单。
+
+  ⛔ 只暴露 `cacheDir/updates` —— 升级包就下在这里（见 UpdateCenter.download）。
+     写 `root-path` 或 `<external-path path="." />` 等于把整个存储交给安装器，
+     而这里只需要一个 APK。
+-->
+<paths>
+    <cache-path name="updates" path="updates/" />
+</paths>

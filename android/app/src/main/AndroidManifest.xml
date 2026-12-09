@@ -13,6 +13,11 @@
          云影那边是 media_kit 的 wakelock 插件在管，这里直接声明。 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- 在线升级：下载 APK 后拉起系统安装器需要它。
+         ⛔ Android 8.0+ 还需要用户为**本应用**单独允许「安装未知应用」，
+            代码里会在拉起安装器前检查并跳转设置页（见 UpdateCenter）。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <!-- 电视上要能装：触摸屏与 leanback 都不作为硬性要求。 -->
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
@@ -111,5 +116,28 @@
             android:exported="false"
             android:screenOrientation="landscape"
             android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <!-- 检查更新 / 下载 APK / 拉起系统安装器。
+             exported=true 与 LibraryActivity 同理：保留
+             `adb shell am start -n com.cloudcine.tv/.UpdateActivity` 这条直连路径，
+             否则每次验证升级都得用遥控器从菜单翻进去。 -->
+        <activity
+            android:name=".UpdateActivity"
+            android:exported="true"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <!-- 把 cacheDir/updates 下的 APK 以 content:// 交给系统安装器。
+             ⛔ 必须带 grantUriPermissions：Android 7.0+ 直接传 file:// 会抛
+                FileUriExposedException。 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

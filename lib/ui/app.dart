@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'providers/app_providers.dart';
 import 'providers/settings_providers.dart';
+import 'providers/update_providers.dart';
 import 'router/app_router.dart';
 import 'theme/app_theme.dart';
 import 'widgets/app_logo.dart';
@@ -38,6 +39,10 @@ class CloudCineApp extends ConsumerWidget {
     // 同样必须有人 watch 才会执行 —— 漏了的话表现是「进度永远同步不出去」，
     // 而且**没有任何报错**。
     ref.watch(progressSyncSchedulerProvider);
+
+    // 启动 8 秒后的静默升级检查（24 小时一次，失败不打扰用户）。
+    // 与上面同一个道理：副作用 Provider 必须有人 watch 才会跑。
+    ref.watch(updateAutoCheckProvider);
 
     // 调试浮层的开关。**用 select 只听这一个字段**：整个 `AppSettings` 有
     // 二十多项，直接 watch 会让「改个音量」也把整棵树重建一遍 —— 而这里

@@ -36,6 +36,7 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import com.cloudcine.tv.library.AutoScraper
 import com.cloudcine.tv.library.CloudCoverFetcher
 import com.cloudcine.tv.library.DeviceIdentity
@@ -59,6 +60,7 @@ import com.cloudcine.tv.library.PlayTarget
 import com.cloudcine.tv.library.ProgressStore
 import com.cloudcine.tv.library.ProgressSync
 import com.cloudcine.tv.library.ProgressSyncGate
+import com.cloudcine.tv.library.UpdateVersions
 import com.cloudcine.tv.library.DriveRemoval
 import com.cloudcine.tv.library.RemovalOutcome
 import com.cloudcine.tv.library.RemovalPlan
@@ -654,6 +656,13 @@ class LibraryActivity : Activity() {
         //    放在 `onCreate` 里会让首帧等它。海报墙先画出来，探测随后就到 ——
         //    它本来就是「顺带问一句」，不该挡住用户看东西。
         root.post { probeRemoteBackupAtStartup() }
+
+        // ── 启动时的静默升级检查 ──────────────────────────────────────
+        //
+        // 延迟 10 秒：让海报墙与首屏查询先跑完；升级检查要联网，不该跟它们抢。
+        // ⛔ **不弹对话框**：只在发现新版时用一句 Toast 告诉用户「菜单 → 检查更新」，
+        //    与静默追更检查同一条红线。24 小时内只查一次（节流在 UpdateCenter）。
+        root.postDelayed({ maybeCheckUpdate() }, UPDATE_CHECK_DELAY_MS)
 
         // ── 进媒体库的静默追更检查 ────────────────────────────────────
         //
@@ -3198,6 +3207,10 @@ class LibraryActivity : Activity() {
             // ⛔ 设置项放在这里（而不是只在作品墙上）：用户看到「刮不出东西」
             //    的瞬间，想找的就是这一项，让他先退回作品墙是白走一步。
             actions.add("刮削设置（TMDB Key / 反代 / 豆瓣 Cookie）" to { openScrapeSettings() })
+            // ⛔ 升级入口放在「刮削设置」之后、「返回 / 文件列表」之前：
+            //    它是**全局**动作，与「同步 / 恢复」同类，但又不该埋在设置页里
+            //    —— 静默检查发现新版时，Toast 指的就是这个菜单项。
+            actions.add(updateMenuLabel() to { openUpdate() })
             actions.add("返回作品墙" to { backToWorks() })
         } else {
             val cur = works.getOrNull(worksGrid.selectedItemPosition)
@@ -3284,6 +3297,10 @@ class LibraryActivity : Activity() {
             actions.add("从网盘恢复（覆盖本地）" to { confirmRestore() })
             // ⛔ 也放在作品墙上：想先配好 TMDB 再刮的人，不该被迫先进一部作品。
             actions.add("刮削设置（TMDB Key / 反代 / 豆瓣 Cookie）" to { openScrapeSettings() })
+            // ⛔ 升级入口放在「刮削设置」之后、「返回 / 文件列表」之前：
+            //    它是**全局**动作，与「同步 / 恢复」同类，但又不该埋在设置页里
+            //    —— 静默检查发现新版时，Toast 指的就是这个菜单项。
+            actions.add(updateMenuLabel() to { openUpdate() })
             // ⛔ **不 `finish()`**（与一级导航上那颗「文件列表」同一条红线）：
             //    媒体库是 App 的首页，`finish()` 掉之后从文件列表按返回就是
             //    **退出 App**，而用户以为只是「退回上一层」。
@@ -3322,6 +3339,30 @@ class LibraryActivity : Activity() {
     /** 刮削设置（TMDB Key / 两个反代地址 / 豆瓣 Cookie）。只读回显，不需要结果。 */
     private fun openScrapeSettings() {
         startActivity(Intent(this, ScrapeSettingsActivity::class.java))
+    }
+
+    /** 检查更新页（下载 APK + 拉起系统安装器）。 */
+    private fun openUpdate() {
+        startActivity(Intent(this, UpdateActivity::class.java))
+    }
+
+    /**
+     * 菜单里「检查更新」的文案。
+     *
+     * 静默检查不弹窗，但发现新版时得让用户知道去哪点 —— 所以把版本号
+     * 直接写进菜单项（`检查更新（发现 0.1.20）`），而不是只写「检查更新」。
+     * 用户跳过过的版本不再显示，与 `UpdateCenter.checkSilently` 同一判据。
+     */
+    private fun updateMenuLabel(): String {
+        val prefs = AppPrefs(this)
+        val pending = prefs.updatePendingVersion ?: return "检查更新"
+        if (pending == prefs.updateSkippedVersion) return "检查更新"
+        val current = UpdateCenter(this).currentVersion()
+        return if (UpdateVersions.isNewer(pending, current)) {
+            "检查更新（发现 $pending）"
+        } else {
+            "检查更新"
+        }
     }
 
     @Deprecated("与 minSdk 21 对齐的旧式回调；androidx 的 registerForActivityResult 本工程没引。")
@@ -4378,6 +4419,32 @@ class LibraryActivity : Activity() {
             return
         }
         checkFollow(force = false)
+    }
+
+    /**
+     * 启动时的**静默**升级检查（24 小时节流在 [UpdateCenter.checkSilently]）。
+     *
+     * ⛔ **不弹对话框、不抢焦点**（红线 12）：只在本页存活时用一句 Toast
+     *    提示「菜单 → 检查更新」。用户没主动问，升级不该打断他看片。
+     * ⛔ 失败只写日志：电视上的网络问题用户也处理不了，弹出来只是噪音。
+     */
+    private fun maybeCheckUpdate() {
+        if (isFinishing || isDestroyed) return
+        val center = UpdateCenter(this)
+        Bg.run({ center.checkSilently() }) { info, err ->
+            if (err != null) {
+                Log.d(TAG, "静默检查更新失败：${err.message}")
+                return@run
+            }
+            if (info == null) return@run
+            if (isFinishing || isDestroyed) return@run
+            Toast.makeText(
+                this,
+                "发现新版本 ${info.version}：菜单 → 检查更新",
+                Toast.LENGTH_LONG,
+            ).show()
+            Log.i(TAG, "静默检查发现新版本 ${info.version}")
+        }
     }
 
     /**
@@ -5880,6 +5947,15 @@ class LibraryActivity : Activity() {
          *    —— 而用户对这个检查**没有任何预期**，晚 1.5 秒他察觉不到。
          */
         const val FOLLOW_LAUNCH_DELAY_MS = 1500L
+
+        /**
+         * 进媒体库后多久开始静默升级检查（毫秒）。
+         *
+         * ⛔ 10 秒：升级检查要发一次 HTTPS 请求并读一个 JSON，比追更检查重，
+         *    但比进度同步（12 秒）轻。排在两者之间，避免同一秒里三条网络请求
+         *    一起出发。24 小时节流在 `UpdateCenter.checkSilently` 里。
+         */
+        const val UPDATE_CHECK_DELAY_MS = 10_000L
 
         /**
          * 进媒体库后多久开始跑「启动那次」进度同步（毫秒）。
