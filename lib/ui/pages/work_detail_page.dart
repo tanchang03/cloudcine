@@ -15,9 +15,11 @@ import '../../domain/services/work_skip_format.dart';
 import '../providers/app_providers.dart';
 import '../providers/follow_providers.dart';
 import '../providers/library_providers.dart';
+import '../providers/library_refresh_providers.dart';
 import '../providers/scrape_providers.dart';
 import '../providers/settings_providers.dart';
 import '../theme/app_theme.dart';
+import '../widgets/clear_playback_progress_dialog.dart';
 import '../widgets/common_widgets.dart';
 import '../widgets/copy_button.dart';
 import '../widgets/customize_work_dialog.dart';
@@ -1124,6 +1126,7 @@ class _InfoColumn extends ConsumerWidget {
             _CustomizeButton(work: work),
             _MergeButton(work: work),
             _SkipButton(work: work),
+            _ClearProgressButton(detail: detail),
             Text(
               '$visibleCount 个文件',
               maxLines: 1,
@@ -1376,6 +1379,109 @@ class _SkipButton extends ConsumerWidget {
         icon: const Icon(Icons.fast_forward_rounded, size: 16),
         label: const Text(
           '片头 / 片尾',
+          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+        ),
+      ),
+    );
+  }
+}
+
+/// 「清理播放进度」入口 —— 勾选要重置的剧集，方便二次追剧。
+///
+/// ## 为什么放在这一排按钮里，而不是每行一个按钮
+///
+/// 它作用于**一批**条目（可以只清一集，也可以清整季）。每行放一个垃圾桶
+/// 会让列表右侧更挤，而且「点整行 = 播放」的既有含义已经占满了那一行。
+/// 一个入口 + 勾选列表，与目录视图的多选删除是同一种交互口径。
+///
+/// ## 没有进度时按钮是灰的
+///
+/// 灰着 + tooltip 说明原因，比直接藏起来好：用户至少知道有这个功能，
+/// 只是当前没有可清的东西。
+class _ClearProgressButton extends ConsumerStatefulWidget {
+  const _ClearProgressButton({required this.detail});
+
+  final WorkDetail detail;
+
+  @override
+  ConsumerState<_ClearProgressButton> createState() =>
+      _ClearProgressButtonState();
+}
+
+class _ClearProgressButtonState extends ConsumerState<_ClearProgressButton> {
+  bool _busy = false;
+
+  bool get _hasProgress => widget.detail.items.any((i) =>
+      widget.detail.maxPositions.containsKey(i.id) ||
+      widget.detail.resumePositions.containsKey(i.id) ||
+      i.lastPlayedAt != null);
+
+  Future<void> _open() async {
+    if (_busy) return;
+    final detail = widget.detail;
+    final result = await ClearPlaybackProgressDialog.show(
+      context,
+      items: detail.items,
+      maxPositions: detail.maxPositions,
+      resumePositions: detail.resumePositions,
+      workTitle: detail.work.title,
+    );
+    if (result == null || result.itemIds.isEmpty) return;
+    if (!mounted) return;
+
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _busy = true);
+    try {
+      await ref.read(mediaRepositoryProvider).clearPlaybackProgress(
+            result.itemIds,
+            clearPlayed: result.clearPlayed,
+          );
+      if (!mounted) return;
+      // 详情页读的是库里的投影，而清理已经落库；推一次信号让它重取。
+      // ⛔ 不能只 invalidate：播放进度信号是这一页既有的刷新通道，
+      //    走同一条路才不会出现「清理完进度条还在、下次进来才消失」。
+      ref.read(playbackProgressSignalProvider.notifier).bump();
+      messenger.showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text('已清理 ${result.itemIds.length} 集的播放进度'),
+        ),
+      );
+    } catch (e) {
+      messenger.showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          content: Text('清理播放进度失败：$e'),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: _hasProgress
+          ? '勾选要清理的剧集。清理后进度条归零，方便二次追剧'
+          : '这部剧还没有播放进度',
+      child: OutlinedButton.icon(
+        onPressed: _hasProgress && !_busy ? _open : null,
+        style: OutlinedButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(9),
+          ),
+        ),
+        icon: _busy
+            ? const SizedBox(
+                width: 15,
+                height: 15,
+                child: CircularProgressIndicator(strokeWidth: 1.8),
+              )
+            : const Icon(Icons.cleaning_services_rounded, size: 16),
+        label: const Text(
+          '清理进度',
           style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
         ),
       ),

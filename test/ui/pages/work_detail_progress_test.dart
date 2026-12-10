@@ -9,6 +9,7 @@ import 'package:cloudcine/domain/entities/media_work.dart';
 import 'package:cloudcine/ui/pages/work_detail_page.dart';
 import 'package:cloudcine/ui/providers/app_providers.dart';
 import 'package:cloudcine/ui/providers/library_refresh_providers.dart';
+import 'package:cloudcine/ui/widgets/clear_playback_progress_dialog.dart';
 import 'package:cloudcine/ui/widgets/media_item_row.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -217,5 +218,52 @@ void main() {
           '这一页每 10 秒白一下。',
     );
     await tester.pumpAndSettle();
+  });
+
+  testWidgets('清理进度：默认全选有进度的集，取消勾选后只清选中的', (tester) async {
+    await pumpDetail(
+      tester,
+      items: [ep('S01E01', episode: 1), ep('S01E02', episode: 2)],
+      watched: {
+        itemKey('S01E01'): const Duration(minutes: 15),
+        itemKey('S01E02'): const Duration(minutes: 30),
+      },
+    );
+
+    await tester.ensureVisible(find.text('清理进度'));
+    await tester.tap(find.text('清理进度'));
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ClearPlaybackProgressDialog), findsOneWidget);
+    expect(
+      find.text('已选 2 / 共 2 集'),
+      findsOneWidget,
+      reason: '有播放记录的条目应当默认勾上',
+    );
+
+    // 取消第二集：只清第一集。
+    final dialog = find.byType(ClearPlaybackProgressDialog);
+    await tester.tap(
+      find.descendant(
+        of: dialog,
+        matching: find.text('进击的巨人 S01E02'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('已选 1 / 共 2 集'), findsOneWidget);
+
+    await tester.tap(find.text('清理 1 集进度'));
+    await tester.pumpAndSettle();
+
+    expect(
+      barOf(tester, '进击的巨人 S01E01'),
+      isNull,
+      reason: '选中的那一集进度条应当消失',
+    );
+    expect(
+      barOf(tester, '进击的巨人 S01E02'),
+      closeTo(0.5, 0.001),
+      reason: '没勾的那一集必须原样保留',
+    );
   });
 }

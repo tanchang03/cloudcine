@@ -145,4 +145,59 @@ void main() {
     await again.load();
     expect(again.book.length, 2);
   });
+
+  test('clearItems 写墓碑：远程旧进度合不回来', () async {
+    final s = makeStore();
+    await s.load();
+    s.recordResume('x', 60_000);
+    s.recordMax('x', 600_000);
+    final before = s.book['x']!;
+
+    final changed = s.clearItems(['x']);
+    expect(changed, 1);
+    final cleared = s.book['x']!;
+    expect(cleared.isCleared, isTrue);
+    expect(cleared.resumeMs, isNull);
+    expect(cleared.maxMs, isNull);
+    expect(cleared.playedAtSec, isNull);
+    expect(
+      cleared.updatedAtSec,
+      greaterThan(before.updatedAtSec),
+      reason: '墓碑的时间戳必须严格前进，否则远程旧值在 LWW 里会赢回来',
+    );
+
+    // 模拟下一轮同步：网盘上那份还是清之前的旧进度。
+    final remote = ProgressBook({'x': before});
+    expect(await s.mergeFrom(remote), 0, reason: '墓碑已经赢过，合并不该改回任何东西');
+    expect(s.book['x']!.isCleared, isTrue);
+    expect(s.book['x']!.maxMs, isNull);
+  });
+
+  test('clearItems(clearPlayed: false) 只清进度条，保留已看', () async {
+    final s = makeStore();
+    await s.load();
+    s.recordPlayed('x', DateTime.fromMillisecondsSinceEpoch(1000 * 1000));
+    s.recordResume('x', 60_000);
+    s.recordMax('x', 600_000);
+
+    s.clearItems(['x'], clearPlayed: false);
+    final entry = s.book['x']!;
+    expect(entry.resumeMs, isNull);
+    expect(entry.maxMs, isNull);
+    expect(entry.playedAtSec, 1000, reason: '保留已读回执');
+    expect(entry.clearedKeepsPlayed, isTrue);
+    expect(entry.isCleared, isTrue);
+  });
+
+  test('清除之后重新播放，墓碑自然解除', () async {
+    final s = makeStore();
+    await s.load();
+    s.recordResume('x', 60_000);
+    s.clearItems(['x']);
+    expect(s.book['x']!.isCleared, isTrue);
+
+    s.recordResume('x', 30_000);
+    expect(s.book['x']!.isCleared, isFalse);
+    expect(s.book['x']!.resumeMs, 30_000);
+  });
 }

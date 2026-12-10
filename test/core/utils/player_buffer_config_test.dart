@@ -52,6 +52,36 @@ void main() {
     });
   });
 
+  group('音频缓冲', () {
+    test('不小于 mpv 默认 0.2s —— 网盘网络流需要更大的缓冲吸收抖动', () {
+      // 背景：mpv 的 `audio-buffer` 默认 0.2s。本地文件够用，但本项目是
+      // 网盘直链网络流，网络 / CPU 一抖就 underrun → 破音。这条把下限钉住，
+      // 挡住将来有人改回默认值或改小。
+      expect(
+        double.parse(PlayerBufferConfig.audioBufferSecs),
+        greaterThanOrEqualTo(0.4),
+        reason: '0.2s 扛不住网络流抖动，见 audioBufferSecs 的文档',
+      );
+    });
+  });
+
+  group('下混归一化', () {
+    test('必须显式打开 —— 本构建的 mpv 默认是 no', () {
+      // 背景：2026-12-10 用产物里的 Mpv.framework 直接读属性，
+      // `audio-normalize-downmix` 的默认值是 **no**。5.1 / 7.1 片源在
+      // 2 声道设备上被 downmix 时，系数直接相加、不做衰减 —— 实测峰值
+      // 到 -0.09 dBFS，大场面削顶就是用户报的「破音」。
+      //
+      // 打开后同一段峰值降到 -7.75 dBFS（约 7.7 dB 余量）。它只影响下混，
+      // 上混 / 多声道输出不受影响，所以可以无条件设。
+      expect(
+        PlayerBufferConfig.normalizeDownmix,
+        'yes',
+        reason: 'mpv 默认 no，5.1→2.0 会削顶，见 normalizeDownmix 的文档',
+      );
+    });
+  });
+
   group('硬件解码：只有电视开', () {
     test('电视下发 mediacodec,auto-safe —— 直通在前、拷贝兜底', () {
       // 背景：mpv 的 `hwdec` 默认是 `no`（纯软解），media_kit 那张默认属性表

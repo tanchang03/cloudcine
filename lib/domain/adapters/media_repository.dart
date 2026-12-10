@@ -520,6 +520,33 @@ abstract class MediaRepository {
   /// 起播那一刻位置就是 0，那时抹掉用户攒下的进度是最坏的结果。
   Future<void> saveMaxPosition(String itemId, Duration position);
 
+  /// 清除这些条目的播放进度（详情页「清理播放进度」的落库入口）。
+  ///
+  /// ## 清除的范围
+  ///
+  ///   * 一定清：续播点（`resume_position_ms`）与历史最大位置
+  ///     （`max_position_ms`）—— 详情页每行底下那条进度条读的就是后者；
+  ///   * [clearPlayed] 为真时，连「已看」标记（`last_played_at`）一起清。
+  ///     这是「二次追剧」的完整语义：点播放会从第一集重新开始，而不是回到
+  ///     上次看过的那一集。代价是：如果这些集是在追剧开始之后才入库的，
+  ///     它们会重新显示 NEW。
+  ///
+  /// ## ⛔ 必须同时写独立进度库的墓碑
+  ///
+  /// 只清 `media_items` 三列的话，下一轮 `ProgressSyncService` 会把网盘上
+  /// 另一台设备的旧进度合回来并回填 —— 用户点了「清理」，半小时后又看到
+  /// 进度条满了。真源是 `ProgressStore`，所以这里必须让仓储拿到它并写墓碑
+  /// （见 `ProgressStore.clearItems`）。
+  ///
+  /// ## 返回
+  ///
+  /// 处理了多少个条目（入参去重后的数量，不保证每一条都真的从「有」变
+  /// 「没有」）。
+  Future<int> clearPlaybackProgress(
+    Iterable<String> itemIds, {
+    bool clearPlayed = true,
+  });
+
   /// 用**播放器实测到的**时长补齐 [itemId] 的 `duration_ms`。
   ///
   /// ## 为什么需要它（进度条缺分母）
@@ -1454,6 +1481,27 @@ class InMemoryMediaRepository implements MediaRepository {
   }
 
   @override
+  Future<int> clearPlaybackProgress(
+    Iterable<String> itemIds, {
+    bool clearPlayed = true,
+  }) async {
+    final ids = itemIds.where((id) => id.isNotEmpty).toSet();
+    if (ids.isEmpty) return 0;
+
+    for (final id in ids) {
+      _resume.remove(id);
+      _maxPositions.remove(id);
+      if (!clearPlayed) continue;
+      _played.remove(id);
+      final item = _items[id];
+      if (item != null && item.lastPlayedAt != null) {
+        _items[id] = item.copyWith(clearLastPlayedAt: true);
+      }
+    }
+    return ids.length;
+  }
+
+  @override
   Future<void> saveDurationIfMissing(String itemId, Duration duration) async {
     // 与 drift 实现同一口径：零 / 负数是「不知道」，不写。
     if (duration <= Duration.zero) return;
@@ -1490,12 +1538,26 @@ class InMemoryMediaRepository implements MediaRepository {
       // 历史最大位置：**只增不减**，与 `saveMaxPosition` 同一口径。
       // 直接赋值的话，一台机器上「看过 40 分钟」会被另一台「刚看 2 分钟」
       // 的回填顶掉 —— 而真源那边本来已经取了并集，这里再退回去就白做了。
-      final max = _durationOrNull(entry.maxMs);
-      if (max != null) {
-        final stored = _maxPositions[e.key];
-        if (stored == null || max > stored) {
-          _maxPositions[e.key] = max;
-          touched = true;
+      //
+      // ⛔ 墓碑例外：用户主动清除时，真源说「没有」就是没有。这里若还按
+      //    「只增不减」保留旧值，进度条会清不掉（与 drift 实现同一条）。
+      if (entry.isCleared) {
+        if (_maxPositions.remove(e.key) != null) touched = true;
+        if (!entry.clearedKeepsPlayed) {
+          if (_played.remove(e.key) != null) touched = true;
+          if (item.lastPlayedAt != null) {
+            _items[e.key] = item.copyWith(clearLastPlayedAt: true);
+            touched = true;
+          }
+        }
+      } else {
+        final max = _durationOrNull(entry.maxMs);
+        if (max != null) {
+          final stored = _maxPositions[e.key];
+          if (stored == null || max > stored) {
+            _maxPositions[e.key] = max;
+            touched = true;
+          }
         }
       }
 

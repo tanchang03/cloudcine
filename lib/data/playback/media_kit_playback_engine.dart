@@ -6,6 +6,7 @@ import 'package:media_kit/media_kit.dart' as mk;
 import 'package:media_kit_video/media_kit_video.dart';
 
 import '../../core/diagnostics/diag_log.dart';
+import '../../core/diagnostics/player_diag.dart';
 import '../../core/diagnostics/resource_probe.dart';
 import '../../core/utils/mpv_cache_state.dart';
 import '../../core/utils/mpv_chapters.dart';
@@ -114,7 +115,11 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
   ///
   /// 内置播放页**不开**（保持默认 `error`）：它没有那条过期检测，
   /// 而 warn 级会把字幕诊断之外的一堆噪音也放进日志缓冲。
-  MediaKitPlaybackEngine({bool tv = false, bool verboseLog = false})
+  MediaKitPlaybackEngine({
+    bool tv = false,
+    bool verboseLog = false,
+    bool resourceProbe = true,
+  })
       : _player = mk.Player(
           configuration: mk.PlayerConfiguration(
             logLevel: verboseLog ? mk.MPVLogLevel.warn : mk.MPVLogLevel.error,
@@ -126,7 +131,8 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
             // **所有**字幕都不显示且不报错。原因见 `PlayerSubtitleConfig`。
             libass: PlayerSubtitleConfig.useLibass,
           ),
-        ) {
+        ),
+        _resourceProbeEnabled = resourceProbe {
     // 渲染控制器**必须**绑定到上面那个 player，且必须在任何 `open()` 之前
     // 建出来。
     //
@@ -155,6 +161,7 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
 
   final mk.Player _player;
   bool _disposed = false;
+  final bool _resourceProbeEnabled;
 
   /// mpv 播放器实例。
   ///
@@ -294,7 +301,9 @@ class MediaKitPlaybackEngine implements PlaybackEngine {
     _startVideoPipelineProbe();
     // 同时开始量这台机器的资源（CPU / 内存 / 磁盘）。理由见 [ResourceProbe]：
     // 视频探针只说「丢没丢帧」，说不出「为什么」。
-    _resourceProbe.start();
+    if (_resourceProbeEnabled && !kDiagDisableResourceProbe) {
+      _resourceProbe.start();
+    }
     // 核对「零拷贝到底配上没有」；没配上就再逼 mpv 解析一次。
     // 这是第 1 步超时那条路的兜底，同时**把结果写进诊断日志**。
     unawaited(_verifyZeroCopyHwdec());

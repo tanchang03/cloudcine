@@ -29,7 +29,16 @@ class PlaybackProgressTest {
         max: Long? = null,
         played: Long? = null,
         updated: Long,
-    ) = ProgressEntry(resumeMs = resume, maxMs = max, playedAtSec = played, updatedAtSec = updated)
+        cleared: Long? = null,
+        keepsPlayed: Boolean = false,
+    ) = ProgressEntry(
+        resumeMs = resume,
+        maxMs = max,
+        playedAtSec = played,
+        clearedAtSec = cleared,
+        clearedKeepsPlayed = keepsPlayed,
+        updatedAtSec = updated,
+    )
 
     private fun skip(
         introStart: Long? = null,
@@ -105,6 +114,30 @@ class PlaybackProgressTest {
     }
 
     @Test
+    fun `墓碑赢时 max 与已读都归零 —— 否则进度条清不掉`() {
+        val cleared = entry(updated = 900, cleared = 900)
+        val old = entry(resume = 60_000, max = 600_000, played = 800, updated = 800)
+
+        val merged = cleared.mergedWith(old)
+
+        assertTrue(merged.isCleared)
+        assertNull(merged.resumeMs)
+        assertNull(merged.maxMs)
+        assertNull(merged.playedAtSec)
+    }
+
+    @Test
+    fun `只清进度条的墓碑保留已读，且仍取较大值`() {
+        val cleared = entry(updated = 900, cleared = 900, keepsPlayed = true)
+        val old = entry(played = 850, updated = 800)
+
+        val merged = cleared.mergedWith(old)
+
+        assertNull(merged.maxMs)
+        assertEquals(850L, merged.playedAtSec)
+    }
+
+    @Test
     fun `null 与 null 相加仍是 null，不编出 0`() {
         // 自己是更新的那一方，而对方三个业务字段全空 ⇒ 合并后仍是自己那份。
         val merged = entry(resume = 10, updated = 2).mergedWith(entry(updated = 1))
@@ -125,6 +158,21 @@ class PlaybackProgressTest {
         // 只有「已读回执」的那一条（点开没看够 10 秒）：三个业务字段只写一个。
         val readOnly = entry(played = 7, updated = 8).toJson()
         assertEquals(mapOf("p" to 7L, "u" to 8L), readOnly)
+    }
+
+    @Test
+    fun `墓碑序列化带 x 与 k —— 少了它们对面会把旧进度合回来`() {
+        val cleared = entry(updated = 42, cleared = 42, keepsPlayed = true)
+        val json = cleared.toJson()
+        assertEquals(3, json.size)
+        assertEquals(42L, json["x"])
+        assertEquals(1, json["k"])
+        assertEquals(42L, json["u"])
+
+        val back = ProgressEntry.fromJson(json)!!
+        assertEquals(42L, back.clearedAtSec)
+        assertTrue(back.clearedKeepsPlayed)
+        assertTrue(back.isCleared)
     }
 
     @Test
@@ -158,9 +206,10 @@ class PlaybackProgressTest {
 
         // ⛔ 断的是**字面量**而不是「再解析回来」：PC 端 `jsonDecode` 读的就是
         //    这串文本，多一个空格/少一个字段都可能让它的 `as int?` 拿到 null。
-        //    ⚠️ 顶层 `v` 是**格式版本**（v2 起多了 `works` 段），两端只在字段
-        //    增删时才动它 —— 改了这里就必须同步改 `playback_progress.dart`。
-        assertEquals("""{"v":2,"items":{"quark:F1":{"r":1000,"m":5000,"p":100,"u":200}}}""", book.toJsonString())
+        //    ⚠️ 顶层 `v` 是**格式版本**（v2 起多了 `works` 段、v3 起进度条目
+        //    多了 `x`/`k` 墓碑），两端只在字段增删时才动它 —— 改了这里就必须
+        //    同步改 `playback_progress.dart`。
+        assertEquals("""{"v":3,"items":{"quark:F1":{"r":1000,"m":5000,"p":100,"u":200}}}""", book.toJsonString())
     }
 
     @Test
@@ -444,7 +493,7 @@ class PlaybackProgressTest {
         val book = ProgressBook()
         book["quark:F1"] = entry(resume = 1000, updated = 100)
         assertEquals(
-            """{"v":2,"items":{"quark:F1":{"r":1000,"u":100}}}""",
+            """{"v":3,"items":{"quark:F1":{"r":1000,"u":100}}}""",
             book.toJsonString(),
         )
     }

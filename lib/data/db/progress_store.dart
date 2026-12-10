@@ -146,6 +146,8 @@ class ProgressStore {
         resumeMs: prev?.resumeMs,
         maxMs: prev?.maxMs,
         playedAtSec: sec,
+        // 重新播放 = 清除状态自然解除。⛔ 不显式写 `null` 的话，墓碑会
+        // 一直跟着这一条，合并时继续把新进度清掉。
         updatedAtSec: _nextUpdated(prev?.updatedAtSec),
       ),
     );
@@ -166,6 +168,7 @@ class ProgressStore {
         resumeMs: value,
         maxMs: prev?.maxMs,
         playedAtSec: prev?.playedAtSec,
+        // 重新有了续播点 = 清除状态解除（见 recordPlayed 的同一条）。
         updatedAtSec: _nextUpdated(prev?.updatedAtSec),
       ),
     );
@@ -184,9 +187,63 @@ class ProgressStore {
         resumeMs: prev?.resumeMs,
         maxMs: positionMs,
         playedAtSec: prev?.playedAtSec,
+        // 重新有了位置 = 清除状态解除（见 recordPlayed 的同一条）。
         updatedAtSec: _nextUpdated(prev?.updatedAtSec),
       ),
     );
+  }
+
+  /// 清除这些条目的播放进度。
+  ///
+  /// ## 参数
+  ///
+  ///   * [itemIds] —— `MediaItem.id`（`provider:fileId`）。
+  ///   * [clearPlayed] —— 是否连「已看」标记（[ProgressEntry.playedAtSec]）
+  ///     一起清。`true` = 完全回到没看过（详情页进度条消失、点播放从第一集
+  ///     开始、追剧 NEW 可能重新出现）；`false` = 只清进度条，保留已读回执。
+  ///
+  /// ## ⛔ 写的是**墓碑**，不是删除
+  ///
+  /// 直接 `_book.items.remove(id)` 的话，下一轮同步会把网盘上另一台设备的
+  /// 旧进度合回来 —— 用户点「清理」，半小时后又看到进度条满了。墓碑的
+  /// [ProgressEntry.clearedAtSec] 参与 LWW，清除结果才能跨端生效。
+  ///
+  /// ## 时间戳必须**严格大于**被清掉的那一条
+  ///
+  /// [ProgressEntry.mergedWith] 在时间戳相等时「保留自己」。如果这里沿用
+  /// `_nextUpdated` 的「取现在与旧值的较大者」，而旧值恰好也在这一秒，
+  /// 墓碑的 `u` 就会等于旧值 —— 另一台设备拿旧进度与它合并时也会「保留
+  /// 自己」，清除就传不过去。所以这里在相等时**再 +1 秒**。
+  ///
+  /// @return 实际改动的条目数（0 = 这些条目本来就没有进度）。
+  int clearItems(
+    Iterable<String> itemIds, {
+    bool clearPlayed = true,
+    DateTime? at,
+  }) {
+    var changed = 0;
+    for (final id in itemIds) {
+      if (id.isEmpty) continue;
+      final prev = _book[id];
+      final nowSec = _nextUpdated(prev?.updatedAtSec, at);
+      // ⛔ 严格大于旧值（理由见方法文档）。
+      final clearSec = (prev != null && nowSec <= prev.updatedAtSec)
+          ? prev.updatedAtSec + 1
+          : nowSec;
+      final next = ProgressEntry(
+        resumeMs: null,
+        maxMs: null,
+        playedAtSec: clearPlayed ? null : prev?.playedAtSec,
+        clearedAtSec: clearSec,
+        clearedKeepsPlayed: !clearPlayed,
+        updatedAtSec: clearSec,
+      );
+      if (prev != null && prev.sameAs(next)) continue;
+      _book[id] = next;
+      changed++;
+    }
+    if (changed > 0) _markDirty();
+    return changed;
   }
 
   /// 把一份**远程**（或从库里导出）的进度合进来。

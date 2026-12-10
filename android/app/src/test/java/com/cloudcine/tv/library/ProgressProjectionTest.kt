@@ -140,4 +140,35 @@ class ProgressProjectionTest {
         assertEquals(1000L, next.maxMs)
         assertEquals(100L, next.playedAtSec)
     }
+
+    @Test
+    fun `墓碑：清掉 max 与 played，不能被只增不减规则挡住`() {
+        val next = ProgressProjection.next(
+            haveResumeMs = 60_000,
+            haveMaxMs = 600_000,
+            havePlayedAtSec = 100,
+            want = ProgressEntry(clearedAtSec = 900, updatedAtSec = 900),
+        )
+        assertNotNull(next)
+        assertNull(next!!.resumeMs)
+        assertNull("清除必须压过「只增不减」", next.maxMs)
+        assertNull("默认连已看一起清", next.playedAtSec)
+    }
+
+    @Test
+    fun `只清进度条的墓碑：保留已看，即使真源没带 played`() {
+        val next = ProgressProjection.next(
+            haveResumeMs = 60_000,
+            haveMaxMs = 600_000,
+            havePlayedAtSec = 100,
+            want = ProgressEntry(
+                clearedAtSec = 900,
+                clearedKeepsPlayed = true,
+                updatedAtSec = 900,
+            ),
+        )
+        assertNotNull(next)
+        assertNull(next!!.maxMs)
+        assertEquals("已看标记必须保留", 100L, next.playedAtSec)
+    }
 }

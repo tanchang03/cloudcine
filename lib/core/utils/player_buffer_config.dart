@@ -41,6 +41,27 @@ class PlayerBufferConfig {
   /// 关掉 stream 层字节缓存（理由见 [tvDisableStreamCache] 上方的文档）。
   static const bool desktopDisableStreamCache = true;
 
+  /// 下混归一化。**必须显式打开**。
+  ///
+  /// 本仓库内置的 libmpv 0.36.0 里 `audio-normalize-downmix` 默认是 **no**
+  /// （2026-12-10 用产物里的 `Mpv.framework` 直接读属性确认）。于是 5.1 / 7.1
+  /// 片源在 2 声道设备（MacBook 扬声器、耳机、电视）上被下混时，系数直接
+  /// 相加、不做衰减 —— 实测同一段 E-AC-3 5.1 的下混峰值到 **-0.09 dBFS**，
+  /// 而打开归一化后是 **-7.75 dBFS**（约 7.7 dB 余量）。大场面一到就削顶，
+  /// 听感就是「破音」。
+  ///
+  /// 打开它只影响**下混**（输出声道数少于片源时）；上混、直通、原生多声道
+  /// 输出都不受影响，所以可以无条件设。它是全局选项，设一次即可跨文件
+  /// 生效（2026-12-10 实测 `loadfile` 之后仍保持）。
+  static const String normalizeDownmix = 'yes';
+
+  /// 音频输出缓冲（秒）。桌面 / 电视共用。
+  ///
+  /// mpv 默认只有 0.2s。**本地**文件足够；但本项目是网盘**网络流**播放，
+  /// 0.2s 扛不住网络 / CPU 抖动 —— 一旦 underrun 就是用户报的「破音」。
+  /// 调到 0.5s 吸收抖动，代价只是起播 / seek 多约 0.3s。
+  static const String audioBufferSecs = '0.5';
+
   // ---- Android TV ----
 
   /// TV 上的 demuxer 缓存上限：**256 MB**，是桌面值的四分之一。
@@ -215,6 +236,14 @@ class PlayerBufferConfig {
     //      显示器**用的，电视上播 24p 片源会有可见的抖动。
     await platform.setProperty('video-sync', 'audio');
 
+    // 音频缓冲：mpv 默认 0.2s，网盘网络流抖动即 underrun → 破音（见
+    // [audioBufferSecs]）。必须在 open() 之前设（与其余选项同理）。
+    await platform.setProperty('audio-buffer', audioBufferSecs);
+
+    // 下混归一化：本构建的 mpv 默认是 no，5.1 → 2.0 直接相加会削顶
+    // （见 [normalizeDownmix]）。只影响下混，多声道输出不受影响。
+    await platform.setProperty('audio-normalize-downmix', normalizeDownmix);
+
     await platform.setProperty(
       'demuxer-readahead-secs',
       readaheadSecsFor(tv: tv),
@@ -237,6 +266,8 @@ class PlayerBufferConfig {
           '预读=${readaheadSecsFor(tv: tv)}s '
           'stream缓存=${disableStreamCache ? '关' : '开'} '
           'hwdec=${hwdec ?? '未下发(mpv 默认=软解)'} '
+          'audio-buffer=${audioBufferSecs}s '
+          '下混归一化=$normalizeDownmix '
           'video-sync=audio',
     );
   }

@@ -1768,6 +1768,7 @@ class LibraryDb(
         }
 
         var changed = 0
+        var playedCleared = false
         d.beginTransaction()
         try {
             for ((id, entry) in book.items) {
@@ -1781,6 +1782,10 @@ class LibraryDb(
                     havePlayedAtSec = have.playedAtSec,
                     want = entry,
                 ) ?: continue // 这一条本来就一致 —— 不写。
+
+                if (entry.isCleared && !entry.clearedKeepsPlayed && have.playedAtSec != null) {
+                    playedCleared = true
+                }
 
                 val values = ContentValues()
                 if (next.resumeMs == null) values.putNull("resume_position_ms")
@@ -1798,12 +1803,19 @@ class LibraryDb(
                 //    `media_items.group_key`，被折走的文件仍挂在源作品名下。
                 //    只算自己名下的文件的话，从另一台设备同步回来的播放记录
                 //    永远落不到目标行上 —— 表现是「最近播放」里少一部。
+                //
+                // ⛔ 清除「已看」时**不能**用 `COALESCE` 兜底：墓碑把某些集的
+                //    `last_played_at` 置 NULL 之后，作品行不该继续挂着旧时间。
+                val sub = "SELECT MAX(mi.last_played_at) FROM media_items mi " +
+                    "WHERE mi.group_key = media_works.key " +
+                    "OR mi.group_key IN (SELECT s.key FROM media_works s " +
+                    "WHERE s.merged_into = media_works.key)"
                 d.execSQL(
-                    "UPDATE media_works SET last_played_at = COALESCE((" +
-                        "SELECT MAX(mi.last_played_at) FROM media_items mi " +
-                        "WHERE mi.group_key = media_works.key " +
-                        "OR mi.group_key IN (SELECT s.key FROM media_works s " +
-                        "WHERE s.merged_into = media_works.key)), last_played_at)",
+                    if (playedCleared) {
+                        "UPDATE media_works SET last_played_at = ($sub)"
+                    } else {
+                        "UPDATE media_works SET last_played_at = COALESCE(($sub), last_played_at)"
+                    },
                 )
             }
             d.setTransactionSuccessful()

@@ -31,6 +31,22 @@ import 'package:flutter/scheduler.dart';
 /// 所以这个开关**只用来对比 CPU / 跟手，不能用来对比流畅度**。
 const bool kDiagBypassRelay = bool.fromEnvironment('CC_DIAG_BYPASS_RELAY');
 
+/// 关闭播放引擎里的资源采样探针。
+///
+/// ## 为什么需要这个开关
+///
+/// 2026-12-10 用 CoreAudio 进程 tap 录播放窗口的实际输出，发现**每 10 秒
+/// 一次、每次约 50ms 的精确静音**，时间点与 `[资源]` 日志逐毫秒对齐。
+/// 资源探针在**播放窗口的 Dart isolate** 上跑（中继也在同一个 isolate）：
+/// `df -k` 起进程、`ProcessInfo.currentRss`、同步刷日志三者叠加，足以把
+/// 这个 isolate 按住几十毫秒 —— 而中继一停，mpv 就可能把音频缓冲抽空。
+///
+/// 这个开关用来做**对照实验**：关掉探针后缺口应消失，就能确认因果。
+/// 生产包默认 `false`；真正的修复应让探针不再阻塞播放 isolate，而不是
+/// 永久关掉诊断。
+const bool kDiagDisableResourceProbe =
+    bool.fromEnvironment('CC_DIAG_DISABLE_RESOURCE_PROBE');
+
 /// 「按键 → 下一帧」的直读埋点。
 ///
 /// ## 为什么 HUD 上的 `FPS` 回答不了这个问题

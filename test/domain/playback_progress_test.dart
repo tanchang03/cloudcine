@@ -96,6 +96,72 @@ void main() {
     });
   });
 
+  group('ProgressEntry —— 清除墓碑', () {
+    test('墓碑赢时 max / 已读都不再取并集（否则进度条清不掉）', () {
+      const cleared = ProgressEntry(clearedAtSec: 900, updatedAtSec: 900);
+      const old = ProgressEntry(
+        resumeMs: 2_900_000,
+        maxMs: 3_000_000,
+        playedAtSec: 800,
+        updatedAtSec: 800,
+      );
+
+      final merged = cleared.mergedWith(old);
+      expect(merged.resumeMs, isNull);
+      expect(merged.maxMs, isNull, reason: '清除必须压过「只增不减」的并集规则');
+      expect(merged.playedAtSec, isNull, reason: '默认连已看标记一起清');
+      expect(merged.isCleared, isTrue);
+    });
+
+    test('只清进度条时保留已读时间，且仍取两边较大值', () {
+      const cleared = ProgressEntry(
+        clearedAtSec: 900,
+        clearedKeepsPlayed: true,
+        updatedAtSec: 900,
+      );
+      const old = ProgressEntry(playedAtSec: 850, updatedAtSec: 800);
+
+      final merged = cleared.mergedWith(old);
+      expect(merged.maxMs, isNull);
+      expect(
+        merged.playedAtSec,
+        850,
+        reason: '本机没播过、只有远程有已读时，也要靠 `clearedKeepsPlayed` 保留它',
+      );
+    });
+
+    test('清除之后重新播放：更新的普通记录赢回墓碑', () {
+      const cleared = ProgressEntry(clearedAtSec: 900, updatedAtSec: 900);
+      const replay = ProgressEntry(
+        resumeMs: 30_000,
+        maxMs: 30_000,
+        playedAtSec: 1000,
+        updatedAtSec: 1000,
+      );
+
+      final merged = cleared.mergedWith(replay);
+      expect(merged.isCleared, isFalse);
+      expect(merged.resumeMs, 30_000);
+      expect(merged.maxMs, 30_000);
+    });
+
+    test('JSON 往返保留 `x` 与 `k`', () {
+      const e = ProgressEntry(
+        clearedAtSec: 42,
+        clearedKeepsPlayed: true,
+        updatedAtSec: 42,
+      );
+      final json = e.toJson();
+      expect(json['x'], 42);
+      expect(json['k'], 1);
+      final back = ProgressEntry.fromJson(json)!;
+      expect(back.clearedAtSec, 42);
+      expect(back.clearedKeepsPlayed, isTrue);
+      expect(back.isCleared, isTrue);
+      expect(back.sameAs(e), isTrue);
+    });
+  });
+
   group('WorkSkipEntry —— 学习出的片头起点', () {
     test('JSON 往返保留起点（`li`）', () {
       const entry = WorkSkipEntry(

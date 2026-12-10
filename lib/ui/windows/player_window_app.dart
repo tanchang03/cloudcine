@@ -1053,7 +1053,21 @@ class _PlayerWindowAppState extends State<PlayerWindowApp> {
     //
     // 独立播放窗口只存在于桌面（`supportsMultiWindow` 已排除 Android），
     // 所以 `tv` 永远是 false。
-    final engine = MediaKitPlaybackEngine(tv: false, verboseLog: true);
+    // ⛔ 独立播放窗口**不跑资源探针**。
+    //
+    // 2026-12-10 用 CoreAudio 进程 tap 录实际输出：探针每 10 秒做一次
+    // `df -k` / RSS 读取 + 同步刷日志，即使把读取挪进 `Isolate.run`，
+    // 主 isolate 仍会停顿 10–30ms；这段停顿会把本窗口里的**本地中继**
+    // 一起按住，mpv 随即出现 10–30ms 的精确静音（用户听感就是「破音」）。
+    // 彻底关掉探针后，30 秒录音零缺口。
+    //
+    // 探针的价值主要在 Android TV 的 4K 诊断（那里是原生 Kotlin 工程），
+    // 而本窗口是 macOS/Windows 独立播放器，优先保证音频连续。
+    final engine = MediaKitPlaybackEngine(
+      tv: false,
+      verboseLog: true,
+      resourceProbe: false,
+    );
     _mkEngine = engine;
     _router = PlaybackEngineRouter(
       defaultEngine: engine,

@@ -45,6 +45,8 @@ class ProgressEntry {
     this.resumeMs,
     this.maxMs,
     this.playedAtSec,
+    this.clearedAtSec,
+    this.clearedKeepsPlayed = false,
     required this.updatedAtSec,
   });
 
@@ -78,8 +80,42 @@ class ProgressEntry {
   /// 会被一次清理动作扰动。
   final int updatedAtSec;
 
-  /// 三个业务字段全空 = 这一条什么信息都没有。
-  bool get isEmpty => resumeMs == null && maxMs == null && playedAtSec == null;
+  /// **用户主动清除**这条播放进度的时刻（Unix 秒）。`null` = 没有清除过。
+  ///
+  /// ## ⛔ 为什么清除要留墓碑，而不是把这一条直接删掉
+  ///
+  /// 与 `DiaryEntry.deletedAtSec` 同一条理由：进度是**跨端同步**的。
+  /// 直接删掉本地这一条后，下一轮同步会把网盘上另一台设备的旧进度
+  /// 原样合回来 —— 用户点了「清理」，半小时后又看到进度条满了。
+  ///
+  /// 留墓碑之后，「清除」本身也参与 LWW：墓碑的 [updatedAtSec] 更大时，
+  /// 合并结果就是「没有进度」。之后用户重新播放，`recordResume` /
+  /// `recordMax` / `recordPlayed` 会写一条不带墓碑的新记录，清除状态自然解除。
+  ///
+  /// ## 与 [maxMs] / [playedAtSec] 的合并关系
+  ///
+  /// 墓碑赢的时候**不能再对 max / played 取较大值**。那两个字段平时是
+  /// 「只增不减」的并集，而清除的语义正好相反 —— 见 [mergedWith]。
+  final int? clearedAtSec;
+
+  /// 这次清除是否**保留「已看」标记**（[playedAtSec]）。
+  ///
+  /// 用户选择「只清进度条」时为 `true`：墓碑仍然要压过远程的续播点与历史
+  /// 位置，但已读回执不能被清掉 —— 否则追剧的 NEW 会重新冒出来。
+  ///
+  /// ## ⛔ 为什么需要这个布尔值，而不是「看 playedAtSec 有没有值」
+  ///
+  /// 本机可能**从来没有播过**这一条（另一台设备播的），此时 `playedAtSec`
+  /// 是空的，但用户仍然表达了「保留已看」的意图。只看字段有没有值的话，
+  /// 这种条目会被当成「连已看一起清」—— 回填时把 `last_played_at` 抹掉。
+  final bool clearedKeepsPlayed;
+
+  /// 这一条是不是一次「清除」留下的墓碑。
+  bool get isCleared => clearedAtSec != null;
+
+  /// 三个业务字段全空、且不是墓碑 = 这一条什么信息都没有。
+  bool get isEmpty =>
+      !isCleared && resumeMs == null && maxMs == null && playedAtSec == null;
 
   /// 只有「已读」而没有「位置」—— 用户在列表里点开过，但没播够 10 秒。
   ///
@@ -102,9 +138,31 @@ class ProgressEntry {
   ///
   /// ⛔ 规则 2 / 3 与规则 1 **方向相反**是刻意的：可加合的量取并集，
   ///    有状态的量取 LWW。把 `maxMs` 也交给 LWW 是最容易犯的那个错。
+  ///
+  /// ## ⛔ 墓碑赢的时候，两条并集规则都要让路
+  ///
+  /// 用户主动清除进度时，[clearedAtSec] 所在的那一条就是墓碑。它赢下 LWW
+  /// 之后必须**整条归零**：如果还按规则 2 取 `max(maxMs)`，另一台设备上
+  /// 「看到 40 分钟」的记录会把清除结果顶回去 —— 表现就是「清理按钮点了
+  /// 没用，进度条还在」。这是清除功能最容易踩的坑，所以单独判一次。
   ProgressEntry mergedWith(ProgressEntry other) {
     final selfWins = updatedAtSec >= other.updatedAtSec;
     final winner = selfWins ? this : other;
+    if (winner.isCleared) {
+      // 墓碑赢：续播点与历史位置一律归零，不能再取并集。
+      // 已读时间则看墓碑是否保留了它（`clearPlayed == false` 时）：
+      // 保留语义下仍取两边较大值，避免「清理一次，最近播放倒退了」。
+      final keepPlayed = winner.clearedKeepsPlayed || winner.playedAtSec != null;
+      return ProgressEntry(
+        resumeMs: winner.resumeMs,
+        maxMs: winner.maxMs,
+        playedAtSec:
+            keepPlayed ? _maxOrNull(winner.playedAtSec, other.playedAtSec) : null,
+        clearedAtSec: winner.clearedAtSec,
+        clearedKeepsPlayed: winner.clearedKeepsPlayed,
+        updatedAtSec: winner.updatedAtSec,
+      );
+    }
     return ProgressEntry(
       resumeMs: winner.resumeMs,
       maxMs: _maxOrNull(maxMs, other.maxMs),
@@ -113,13 +171,15 @@ class ProgressEntry {
     );
   }
 
-  /// 这一条与 [other] 是否**内容相同**（含 [updatedAtSec]）。
+  /// 这一条与 [other] 是否**内容相同**（含 [updatedAtSec] 与清除标记）。
   ///
   /// 合并后用它判断「要不要回写 / 要不要上传」—— 内容没变就不要动网盘。
   bool sameAs(ProgressEntry other) =>
       resumeMs == other.resumeMs &&
       maxMs == other.maxMs &&
       playedAtSec == other.playedAtSec &&
+      clearedAtSec == other.clearedAtSec &&
+      clearedKeepsPlayed == other.clearedKeepsPlayed &&
       updatedAtSec == other.updatedAtSec;
 
   /// 序列化成一个紧凑的 JSON 对象（`null` 的字段直接省掉）。
@@ -130,6 +190,11 @@ class ProgressEntry {
         if (resumeMs != null) 'r': resumeMs,
         if (maxMs != null) 'm': maxMs,
         if (playedAtSec != null) 'p': playedAtSec,
+        // `x` = 清除时刻（墓碑）。⛔ 不能省：省掉它，另一台设备会认为
+        // 「这一条只是没有进度」，然后按并集规则把旧 max 合回来。
+        if (clearedAtSec != null) 'x': clearedAtSec,
+        // `k` = 这次清除是否保留「已看」。只在墓碑上出现。
+        if (clearedKeepsPlayed) 'k': 1,
         'u': updatedAtSec,
       };
 
@@ -142,10 +207,14 @@ class ProgressEntry {
     if (raw is! Map) return null;
     final u = _asInt(raw['u']);
     if (u == null) return null; // 没有合并判据的条目无法参与 LWW，只能丢。
+    final clearedAt = _asInt(raw['x']);
     return ProgressEntry(
       resumeMs: _asInt(raw['r']),
       maxMs: _asInt(raw['m']),
       playedAtSec: _asInt(raw['p']),
+      clearedAtSec: clearedAt,
+      clearedKeepsPlayed:
+          clearedAt != null && (raw['k'] == true || raw['k'] == 1),
       updatedAtSec: u,
     );
   }
@@ -153,6 +222,7 @@ class ProgressEntry {
   @override
   String toString() =>
       'ProgressEntry(resume=$resumeMs, max=$maxMs, played=$playedAtSec, '
+      'cleared=$clearedAtSec${clearedKeepsPlayed ? "(保留已看)" : ""}, '
       'updated=$updatedAtSec)';
 
   static int? _asInt(Object? v) {
@@ -556,5 +626,9 @@ class ProgressBook {
   ///     ⛔ v1 的读取端（旧版本应用）会**忽略** `works` 并照常写回 ——
   ///     于是它上传的那一份会把作品级记录**丢掉**。这是接受的：那一端
   ///     本来就不认识这个功能，而它下一次同步会从另一端再合回来。
-  static const int formatVersion = 2;
+  ///   * **v3** —— 进度条目多了 `x`（用户主动清除的墓碑，见
+  ///     [ProgressEntry.clearedAtSec]）。旧读取端会忽略 `x`，于是它可能
+  ///     在合并时把被清除的 max 又并回来；这是接受的：旧版本本来就不认识
+  ///     「清除」，而新版本下一次同步会重新上传墓碑并纠正。
+  static const int formatVersion = 3;
 }

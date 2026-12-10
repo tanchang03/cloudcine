@@ -912,6 +912,57 @@ class DriftMediaRepository implements MediaRepository {
   }
 
   @override
+  Future<int> clearPlaybackProgress(
+    Iterable<String> itemIds, {
+    bool clearPlayed = true,
+  }) async {
+    final ids = itemIds.where((id) => id.isNotEmpty).toSet().toList(growable: false);
+    if (ids.isEmpty) return 0;
+
+    // 1. **先写独立进度库的墓碑并落盘**。它是真源，也是下一轮同步的判据：
+    //    先清投影再写墓碑的话，万一中途失败，下一轮会按「库里没有进度」
+    //    播种，把网盘上的旧进度合回来。
+    final store = _progress;
+    if (store != null) {
+      store.clearItems(ids, clearPlayed: clearPlayed);
+      await store.flush();
+    }
+
+    // 2. 清投影列。`Value.absent()` = 这一列不动（保留已看标记）。
+    await _db.transaction(() async {
+      for (final chunk in _chunkedList(ids, _sqlChunk)) {
+        await (_db.update(_db.mediaItems)
+              ..where((t) => t.id.isIn(chunk)))
+            .write(MediaItemsCompanion(
+          resumePositionMs: const Value(null),
+          maxPositionMs: const Value(null),
+          lastPlayedAt:
+              clearPlayed ? const Value(null) : const Value.absent(),
+        ));
+      }
+
+      // 3. 「最近播放」是 `media_works.last_played_at` 的冗余列。清掉已看
+      //    标记之后必须重算，否则海报墙里这部剧还挂在原来的时间点上。
+      //    ⛔ 这里**不能**用 `COALESCE(..., last_played_at)` 兜底 —— 清除
+      //    的语义就是允许它变空。
+      if (clearPlayed) {
+        await _db.customStatement('''
+          UPDATE media_works SET last_played_at = (
+            SELECT MAX(mi.last_played_at) FROM media_items mi
+            WHERE mi.group_key = media_works.key
+               OR mi.group_key IN (
+                 SELECT s.key FROM media_works s
+                 WHERE s.merged_into = media_works.key
+               )
+          )
+        ''');
+      }
+    });
+
+    return ids.length;
+  }
+
+  @override
   Future<void> saveDurationIfMissing(String itemId, Duration duration) async {
     // 零 / 负数是「不知道」，不是「时长 0 秒」。写成 0 会让进度条的分母
     // 判定从「缺失」变成「有值」，从而画出 `x / 0` 这种越界比例。
@@ -968,6 +1019,7 @@ class DriftMediaRepository implements MediaRepository {
     }
 
     var changed = 0;
+    var playedCleared = false;
     await _db.transaction(() async {
       for (final e in book.items.entries) {
         final have = current[e.key];
@@ -987,19 +1039,39 @@ class DriftMediaRepository implements MediaRepository {
         final haveMax = have[1];
         // 历史最大位置是**只增不减**的：真源里那份可能反而更小（比如这条
         // 进度是另一台机器更早写的），此时保留库里的较大值。
-        final nextMax = (haveMax != null &&
-                (wantMax == null || haveMax >= wantMax))
-            ? haveMax
-            : wantMax;
+        //
+        // ⛔ 墓碑例外：用户主动清除时，真源说「没有」就是没有。这里若还按
+        //    「只增不减」保留旧值，进度条会清不掉（`ProgressEntry` 的
+        //    合并规则里也专门给墓碑让了路）。
+        final nextMax = entry.isCleared
+            ? wantMax
+            : ((haveMax != null && (wantMax == null || haveMax >= wantMax))
+                ? haveMax
+                : wantMax);
 
         final playedSec = entry.playedAtSec;
         final havePlayedMs = have[2];
         final wantPlayedMs = playedSec == null ? null : playedSec * 1000;
-        // 已读回执同样只前进。
-        final nextPlayedMs = (havePlayedMs != null &&
-                (wantPlayedMs == null || havePlayedMs >= wantPlayedMs))
-            ? havePlayedMs
-            : wantPlayedMs;
+        // 已读回执同样只前进；墓碑的「清已看」分支才允许置空。
+        // ⛔ `clearPlayed: false` 的墓碑会保留已读，此时仍要取两边较大值
+        //    （本机可能没播过、只有远程有已读时间）。
+        final nextPlayedMs = entry.isCleared
+            ? (entry.clearedKeepsPlayed
+                ? (havePlayedMs == null
+                    ? wantPlayedMs
+                    : ((wantPlayedMs == null || havePlayedMs >= wantPlayedMs)
+                        ? havePlayedMs
+                        : wantPlayedMs))
+                : null)
+            : ((havePlayedMs != null &&
+                    (wantPlayedMs == null || havePlayedMs >= wantPlayedMs))
+                ? havePlayedMs
+                : wantPlayedMs);
+        if (entry.isCleared &&
+            !entry.clearedKeepsPlayed &&
+            havePlayedMs != null) {
+          playedCleared = true;
+        }
 
         if (haveResume == wantResume &&
             haveMax == nextMax &&
@@ -1026,13 +1098,26 @@ class DriftMediaRepository implements MediaRepository {
       //    会一直是空的 —— 而详情页里每集的进度条却是对的，看起来像两套数据。
       //
       //    只按**已有值**重算（`COALESCE` 兜底保留旧值），不发明时间。
+      //    ⛔ 但清除「已看」标记时必须允许它变空：墓碑把某些集的
+      //    `last_played_at` 置 NULL 之后，作品行不该继续挂着旧时间。
       //
       //    ⛔ 必须**穿透折叠**：归一不改 `media_items.group_key`，被折走的
       //    那些文件仍挂在源作品名下。只算自己名下的文件的话，从另一台设备
       //    同步回来的播放记录永远落不到目标行上 —— 与 `markPlayed` 漏写
       //    目标行是同一类问题（「最近播放」里少一部，别处全对）。
       if (changed > 0) {
-        await _db.customStatement('''
+        await _db.customStatement(playedCleared
+            ? '''
+          UPDATE media_works SET last_played_at = (
+            SELECT MAX(mi.last_played_at) FROM media_items mi
+            WHERE mi.group_key = media_works.key
+               OR mi.group_key IN (
+                 SELECT s.key FROM media_works s
+                 WHERE s.merged_into = media_works.key
+               )
+          )
+        '''
+            : '''
           UPDATE media_works SET last_played_at = COALESCE((
             SELECT MAX(mi.last_played_at) FROM media_items mi
             WHERE mi.group_key = media_works.key

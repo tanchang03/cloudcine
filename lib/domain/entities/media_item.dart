@@ -373,6 +373,7 @@ class MediaItem {
     String? thumbUrl,
     double? faceAnchorX,
     DateTime? lastPlayedAt,
+    bool clearLastPlayedAt = false,
     DateTime? updatedAt,
   }) =>
       MediaItem(
@@ -405,7 +406,8 @@ class MediaItem {
         isSampleOrExtra: isSampleOrExtra ?? this.isSampleOrExtra,
         thumbUrl: thumbUrl ?? this.thumbUrl,
         faceAnchorX: faceAnchorX ?? this.faceAnchorX,
-        lastPlayedAt: lastPlayedAt ?? this.lastPlayedAt,
+        lastPlayedAt:
+            clearLastPlayedAt ? null : (lastPlayedAt ?? this.lastPlayedAt),
         firstSeenAt: firstSeenAt,
         updatedAt: updatedAt ?? this.updatedAt,
       );

@@ -67,6 +67,23 @@ data class ProgressEntry(
     val playedAtSec: Long? = null,
 
     /**
+     * **用户主动清除**这条播放进度的时刻（Unix 秒）。`null` = 没有清除过。
+     *
+     * 与 PC 端的 `ProgressEntry.clearedAtSec` 逐字同口径。墓碑参与 LWW：
+     * 它赢的时候 `resumeMs` / `maxMs` 必须整条归零，不能再取并集 —— 否则
+     * 另一台设备上的旧进度会把清除结果顶回去。
+     */
+    val clearedAtSec: Long? = null,
+
+    /**
+     * 这次清除是否**保留「已看」标记**（[playedAtSec]）。
+     *
+     * 用户选择「只清进度条」时为 `true`。⛔ 不能靠「[playedAtSec] 有没有值」
+     * 推断：本机可能从没播过这一条，但用户仍然表达了「保留已看」的意图。
+     */
+    val clearedKeepsPlayed: Boolean = false,
+
+    /**
      * 这一条**最后一次被写入**的时刻（Unix 秒）。
      *
      * ## 为什么必须单独存一份，而不是复用 [playedAtSec]
@@ -83,9 +100,13 @@ data class ProgressEntry(
     val updatedAtSec: Long,
 ) {
 
-    /** 三个业务字段全空 = 这一条什么信息都没有。 */
+    /** 这一条是不是一次「清除」留下的墓碑。 */
+    val isCleared: Boolean
+        get() = clearedAtSec != null
+
+    /** 三个业务字段全空、且不是墓碑 = 这一条什么信息都没有。 */
     val isEmpty: Boolean
-        get() = resumeMs == null && maxMs == null && playedAtSec == null
+        get() = !isCleared && resumeMs == null && maxMs == null && playedAtSec == null
 
     /**
      * 只有「已读」而没有「位置」—— 用户在列表里点开过，但没播够 10 秒。
@@ -114,6 +135,19 @@ data class ProgressEntry(
      */
     fun mergedWith(other: ProgressEntry): ProgressEntry {
         val winner = if (updatedAtSec >= other.updatedAtSec) this else other
+        if (winner.isCleared) {
+            // 墓碑赢：续播点与历史位置一律归零，不能再取并集。
+            // 保留已看时仍取两边较大值，避免「清理一次，最近播放倒退」。
+            val keepPlayed = winner.clearedKeepsPlayed || winner.playedAtSec != null
+            return ProgressEntry(
+                resumeMs = winner.resumeMs,
+                maxMs = winner.maxMs,
+                playedAtSec = if (keepPlayed) maxOrNull(winner.playedAtSec, other.playedAtSec) else null,
+                clearedAtSec = winner.clearedAtSec,
+                clearedKeepsPlayed = winner.clearedKeepsPlayed,
+                updatedAtSec = winner.updatedAtSec,
+            )
+        }
         return ProgressEntry(
             resumeMs = winner.resumeMs,
             maxMs = maxOrNull(maxMs, other.maxMs),
@@ -122,11 +156,13 @@ data class ProgressEntry(
         )
     }
 
-    /** 这一条与 [other] 是否**内容相同**（含 [updatedAtSec]）。 */
+    /** 这一条与 [other] 是否**内容相同**（含 [updatedAtSec] 与清除标记）。 */
     fun sameAs(other: ProgressEntry): Boolean =
         resumeMs == other.resumeMs &&
             maxMs == other.maxMs &&
             playedAtSec == other.playedAtSec &&
+            clearedAtSec == other.clearedAtSec &&
+            clearedKeepsPlayed == other.clearedKeepsPlayed &&
             updatedAtSec == other.updatedAtSec
 
     /**
@@ -141,12 +177,17 @@ data class ProgressEntry(
         resumeMs?.let { out["r"] = it }
         maxMs?.let { out["m"] = it }
         playedAtSec?.let { out["p"] = it }
+        // `x` = 清除时刻（墓碑）；`k` = 这次清除是否保留「已看」。
+        clearedAtSec?.let { out["x"] = it }
+        if (clearedKeepsPlayed) out["k"] = 1
         out["u"] = updatedAtSec
         return out
     }
 
     override fun toString(): String =
-        "ProgressEntry(resume=$resumeMs, max=$maxMs, played=$playedAtSec, updated=$updatedAtSec)"
+        "ProgressEntry(resume=$resumeMs, max=$maxMs, played=$playedAtSec, " +
+            "cleared=$clearedAtSec${if (clearedKeepsPlayed) "(保留已看)" else ""}, " +
+            "updated=$updatedAtSec)"
 
     companion object {
 
@@ -161,10 +202,14 @@ data class ProgressEntry(
             val map = raw as? Map<*, *> ?: return null
             // 没有合并判据的条目无法参与 LWW，只能丢。
             val updated = asLong(map["u"]) ?: return null
+            val clearedAt = asLong(map["x"])
             return ProgressEntry(
                 resumeMs = asLong(map["r"]),
                 maxMs = asLong(map["m"]),
                 playedAtSec = asLong(map["p"]),
+                clearedAtSec = clearedAt,
+                clearedKeepsPlayed = clearedAt != null &&
+                    (map["k"] == true || map["k"] == 1L || map["k"] == 1),
                 updatedAtSec = updated,
             )
         }
@@ -532,8 +577,10 @@ class ProgressBook(
          * 版本沿革：
          *   * **v1** —— 只有 `items`（逐条播放进度）。
          *   * **v2** —— 多了 `works`（作品级片头 / 片尾，见 [WorkSkipEntry]）。
+         *   * **v3** —— 进度条目多了 `x` / `k`（用户主动清除的墓碑，见
+         *     [ProgressEntry.clearedAtSec]）。
          */
-        const val FORMAT_VERSION = 2
+        const val FORMAT_VERSION = 3
 
         /**
          * 从 JSON 文本解析。
@@ -620,17 +667,32 @@ object ProgressProjection {
         havePlayedAtSec: Long?,
         want: ProgressEntry,
     ): Applied? {
-        val wantResume = want.resumeMs?.takeIf { it > 0L }
-        val wantMax = want.maxMs?.takeIf { it > 0L }
+        // ⛔ 墓碑例外：用户主动清除时，真源说「没有」就是没有。max 那条
+        //    「只增不减」的规则必须让路，否则进度条清不掉。
+        val wantResume = if (want.isCleared) null else want.resumeMs?.takeIf { it > 0L }
+        val wantMax = if (want.isCleared) null else want.maxMs?.takeIf { it > 0L }
 
-        val nextMax = if (haveMaxMs != null && (wantMax == null || haveMaxMs >= wantMax)) {
+        val nextMax = if (want.isCleared) {
+            null
+        } else if (haveMaxMs != null && (wantMax == null || haveMaxMs >= wantMax)) {
             haveMaxMs
         } else {
             wantMax
         }
 
         val wantPlayed = want.playedAtSec
-        val nextPlayed = if (havePlayedAtSec != null &&
+        val nextPlayed = if (want.isCleared) {
+            if (want.clearedKeepsPlayed) {
+                when {
+                    havePlayedAtSec == null -> wantPlayed
+                    wantPlayed == null -> havePlayedAtSec
+                    havePlayedAtSec >= wantPlayed -> havePlayedAtSec
+                    else -> wantPlayed
+                }
+            } else {
+                null
+            }
+        } else if (havePlayedAtSec != null &&
             (wantPlayed == null || havePlayedAtSec >= wantPlayed)
         ) {
             havePlayedAtSec

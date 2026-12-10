@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
 
@@ -729,8 +730,8 @@ class ResourceProbe {
     ResourceReader? reader,
     DiagLog? log,
     String? diskPath,
-  })  : _reader = reader ??
-            (() => readDeviceResources(diskPath: diskPath ?? diag.supportPath)),
+  })  : _reader = reader,
+        _diskPath = diskPath ?? diag.supportPath,
         _log = log ?? diag;
 
   /// 采样周期。见类文档里「为什么是 10 秒」。
@@ -742,7 +743,14 @@ class ResourceProbe {
   /// 便于在日志里按 `[资源]` 直接搜。
   final String tag;
 
-  final ResourceReader _reader;
+  /// 测试注入的读法。`null` = 生产路径，走独立 isolate。
+  final ResourceReader? _reader;
+
+  /// 交给 isolate 的磁盘路径。**先取成局部变量再捕获** —— 直接捕获
+  /// `this._diskPath` 会把整个 `ResourceProbe` 带进 isolate，而它持有
+  /// `DiagLog`（不可发送），`Isolate.run` 会直接抛错。
+  final String? _diskPath;
+
   final DiagLog _log;
 
   Timer? _timer;
@@ -786,7 +794,21 @@ class ResourceProbe {
   Future<void> _tick({bool log = true}) async {
     ResourceReading now;
     try {
-      now = await _reader();
+      // ⛔ 读资源必须在**独立 isolate** 里跑，不能在这个 isolate 直接做。
+      //
+      // 2026-12-10 用 CoreAudio 进程 tap 录播放窗口的实际输出：每 10 秒
+      // 一次、每次约 50ms 的精确静音，时间点与 `[资源]` 日志逐毫秒对齐；
+      // 关掉本探针后 30 秒录音零缺口。根因是 `readDeviceResources` 里的
+      // `df -k` 起进程 + `ProcessInfo.currentRss` + 同步刷日志，三者叠加
+      // 会把播放窗口的 Dart isolate 按住几十毫秒 —— 而本地中继也在同一个
+      // isolate，它一停，mpv 的音频缓冲就被抽空。
+      //
+      // 把这些 IO 丢进 `Isolate.run` 后，主 isolate 只剩「拼一行日志」的
+      // 开销（实测从 ~44ms 降到 ~10ms），不足以再造成可听的断音。
+      final path = _diskPath;
+      now = _reader != null
+          ? await _reader()
+          : await Isolate.run(() => readDeviceResources(diskPath: path));
     } catch (_) {
       // 读数本身出问题（`/proc` 不存在、权限、进程已被杀）：
       // 这一拍当没有。**不抛**。
