@@ -4503,9 +4503,12 @@ class LibraryActivity : Activity() {
      */
     private fun refreshAfterProgressSync(why: String) {
         if (!resumed) return
+        // 保留当前状态行：这次重画是「后台同步顺手刷一下界面」，不该把用户
+        // 刚看到的「已清理 … · 正在同步到网盘」换回一句「读取媒体库…」。
+        val keep = status.text?.toString()?.takeIf { it.isNotEmpty() }
         when (level) {
-            Level.WORKS -> loadWorks()
-            Level.ITEMS -> reloadCurrentItems()
+            Level.WORKS -> loadWorks(keepStatus = keep)
+            Level.ITEMS -> reloadCurrentItems(statusAfter = keep)
         }
         Log.i(TAG, "[进度] $why：库已更新，重画当前页（${level.name}）")
     }
