@@ -51,6 +51,7 @@ class UpdateActivity : Activity() {
     private lateinit var skip: TextView
     private lateinit var progress: ProgressBar
     private lateinit var versionLine: TextView
+    private lateinit var guide: InstallGuideDialogView
 
     private var info: UpdateInfo? = null
     private var asset: UpdateAsset? = null
@@ -58,6 +59,10 @@ class UpdateActivity : Activity() {
 
     /** 已下载好的 APK。重试安装时复用它，不重新下一遍。 */
     private var downloaded: File? = null
+
+    /** 刚从系统设置页回来：允许后自动续上安装，不用用户再猜点哪。 */
+    private var awaitingPermission = false
+    private var awaitingSince = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,10 +73,42 @@ class UpdateActivity : Activity() {
             isVerticalScrollBarEnabled = false
         }
         scroll.addView(buildContent(), FrameLayout.LayoutParams(MATCH, WRAP))
-        setContentView(scroll)
+
+        val root = FrameLayout(this).apply { setBackgroundColor(BG) }
+        root.addView(scroll, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        guide = InstallGuideDialogView(this).apply {
+            onPrimary = { onGuidePrimary() }
+            onSecondary = { onGuideSecondary() }
+        }
+        root.addView(guide, FrameLayout.LayoutParams(MATCH, MATCH))
+        setContentView(root)
 
         // 进页面就查一次：用户点「检查更新」进来，就是想现在知道结果。
         check()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!awaitingPermission) return
+        awaitingPermission = false
+        val file = downloaded ?: return
+        // 只认最近这一次「去设置」：用户从设置页绕去别处很久再回来时，
+        // 不该突然弹出安装器。
+        if (System.currentTimeMillis() - awaitingSince > PERMISSION_RETURN_WINDOW_MS) {
+            status.setTextColor(DIM)
+            status.text = "已返回。安装包还在，需要继续安装时点下面的按钮。"
+            setAction(continueLabel())
+            return
+        }
+        if (center.canInstallPackages()) {
+            // 用户已经打开开关：直接续上刚才的安装，不再让他点第二次。
+            startInstall(file)
+        } else {
+            status.setTextColor(WARN_YELLOW)
+            status.text = "已从设置返回，但还没检测到开关打开。打开「安装未知来源的应用」后，点下面的「继续安装」。"
+            setAction(continueLabel())
+        }
     }
 
     // ------------------------------------------------------------------
@@ -231,6 +268,8 @@ class UpdateActivity : Activity() {
         info = null
         asset = null
         downloaded = null
+        awaitingPermission = false
+        guide.dismiss()
         skip.visibility = View.GONE
         progress.visibility = View.GONE
         notes.text = ""
@@ -280,17 +319,11 @@ class UpdateActivity : Activity() {
 
     private fun install() {
         val a = asset ?: return
-        if (!center.canInstallPackages()) {
-            status.setTextColor(WARN_YELLOW)
-            status.text = "需要先允许「云影」安装未知来源应用。已打开系统设置，允许后返回这里再点一次。"
-            center.openInstallPermissionSettings()
-            return
-        }
 
         // 已经下好了（例如上次拉起安装器后用户又回来）：直接复用，别重下。
         val cached = downloaded
         if (cached != null && cached.exists()) {
-            openInstaller(cached)
+            startInstall(cached)
             return
         }
 
@@ -326,9 +359,59 @@ class UpdateActivity : Activity() {
 
             progress.progress = 100
             downloaded = file
-            openInstaller(file)
+            startInstall(file)
         }
     }
+
+    // ------------------------------------------------------------------
+    // 安装权限引导
+    // ------------------------------------------------------------------
+
+    /**
+     * 安装包已就绪，准备拉起系统安装器。
+     *
+     * ⛔ 权限检查放在**下载之后**：点按钮先看到进度，而不是被一个用户看不懂的
+     *    提示挡住。安装包留在缓存里，授权后直接复用。
+     */
+    private fun startInstall(file: File) {
+        if (!center.canInstallPackages()) {
+            showPermissionGuide()
+            return
+        }
+        openInstaller(file)
+    }
+
+    private fun showPermissionGuide(openFailed: Boolean = false) {
+        guide.setPrimaryLabel(if (openFailed) "我已开启" else "去设置")
+        guide.show(
+            if (openFailed) MANUAL_STEPS else GUIDE_STEPS,
+            primaryLabel = if (openFailed) "我已开启" else "去设置",
+        )
+        status.setTextColor(WARN_YELLOW)
+        status.text = "安装包已下载好。按弹窗提示允许「云影」安装应用后会自动继续。"
+        setAction(continueLabel())
+    }
+
+    private fun onGuidePrimary() {
+        if (!center.openInstallPermissionSettings()) {
+            // 打不开设置页就把手动路径摆在正文里，别让用户以为已经跳过去了。
+            showPermissionGuide(openFailed = true)
+            return
+        }
+        awaitingPermission = true
+        awaitingSince = System.currentTimeMillis()
+        status.setTextColor(DIM)
+        status.text = "已打开「账号与安全」。打开「安装未知来源的应用」后按返回键，会自动继续安装。"
+    }
+
+    private fun onGuideSecondary() {
+        status.setTextColor(DIM)
+        status.text = "安装包已下载好，随时可以继续安装。"
+        setAction(continueLabel())
+    }
+
+    private fun continueLabel(): String =
+        info?.version?.let { "继续安装 $it" } ?: "继续安装"
 
     /**
      * 跳过当前发现的版本。
@@ -363,6 +446,11 @@ class UpdateActivity : Activity() {
     // ------------------------------------------------------------------
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // 引导弹窗开着时，方向键/OK 全部交给它，绝不能漏到下面的按钮上。
+        if (guide.isShowing) {
+            if (event.action == KeyEvent.ACTION_DOWN) guide.onKey(event.keyCode)
+            return true
+        }
         if (isCenter(event.keyCode) && (action.hasFocus() || skip.hasFocus())) {
             // ⛔ DOWN 与 UP 都要吞：只吞 DOWN 的话，焦点系统还会用 UP 再点一次。
             if (event.action == KeyEvent.ACTION_DOWN) {
@@ -393,5 +481,28 @@ class UpdateActivity : Activity() {
         private const val OK_GREEN = 0xFF5FD08A.toInt()
         private const val BAD_RED = 0xFFFF8A8A.toInt()
         private const val WARN_YELLOW = 0xFFFFC46B.toInt()
+
+        /** 从「去设置」到返回的合理窗口：超过就视为放弃，不再自动拉起安装器。 */
+        private const val PERMISSION_RETURN_WINDOW_MS = 10L * 60 * 1000
+
+        /**
+         * 电视上的安装权限藏在系统设置里，小米电视尤其绕。
+         * 必须把「在哪、点哪个、回来怎么办」一次说清，否则用户只会看到
+         * 「点了没反应」。
+         */
+        private const val GUIDE_STEPS =
+            "安装包已下载好，只差最后一步：\n\n" +
+                "1. 点「去设置」，打开「账号与安全」\n" +
+                "2. 打开「安装未知来源的应用」\n" +
+                "3. 按返回键回到云影，会自动继续安装\n\n" +
+                "如果没找到开关：电视首页 → 设置 → 账号与安全"
+
+        private const val MANUAL_STEPS =
+            "没找到可自动打开的设置页，请手动操作：\n\n" +
+                "1. 按遥控器「主页」键回到电视首页\n" +
+                "2. 进入 设置 → 账号与安全\n" +
+                "3. 打开「安装未知来源的应用」\n" +
+                "4. 重新打开云影 → 检查更新 → 继续安装\n\n" +
+                "安装包已下载好，不需要重新下载。"
     }
 }

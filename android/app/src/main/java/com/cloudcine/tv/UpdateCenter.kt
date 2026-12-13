@@ -1,5 +1,6 @@
 package com.cloudcine.tv
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
@@ -185,25 +186,82 @@ class UpdateCenter(private val context: Context) {
         context.startActivity(intent)
     }
 
-    /** Android 8.0+ 需要用户为「本应用」单独允许安装未知来源应用。 */
-    fun canInstallPackages(): Boolean =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.packageManager.canRequestPackageInstalls()
-        } else {
-            true
-        }
+    /**
+     * 能不能拉起系统安装器。
+     *
+     * ⛔ **不能只看 `canRequestPackageInstalls()`**：小米电视把「安装未知来源
+     *    的应用」做成了**全局**开关（存在 `Settings.Secure.install_non_market_apps`），
+     *    标准 API 在开关打开时仍然返回 false（2026-12 真机实测，Android 9 /
+     *    MiTV-MFTP0）。旧代码据此在下载前直接 return，用户看到的就是
+     *    「点了下载没反应」。
+     *
+     * ⛔ 这里也不能直接返回 true 糊过去：标准 AOSP 设备上确实需要用户授权，
+     *    真正的拦截交给系统安装器，但至少我们要能识别出「已经允许」的电视。
+     */
+    fun canInstallPackages(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        if (context.packageManager.canRequestPackageInstalls()) return true
+        return globalUnknownSourcesAllowed()
+    }
 
-    fun openInstallPermissionSettings() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val intent = Intent(
-            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-            Uri.parse("package:${context.packageName}"),
-        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        try {
-            context.startActivity(intent)
-        } catch (e: Exception) {
-            Log.w(TAG, "打不开「安装未知应用」设置页", e)
+    /** 小米电视的全局开关：`1` = 允许安装未知来源应用。 */
+    private fun globalUnknownSourcesAllowed(): Boolean = try {
+        Settings.Secure.getInt(
+            context.contentResolver,
+            "install_non_market_apps",
+            0,
+        ) == 1
+    } catch (e: Exception) {
+        Log.w(TAG, "读取 install_non_market_apps 失败", e)
+        false
+    }
+
+    /**
+     * 打开「允许安装未知应用」设置页，返回是否成功拉起。
+     *
+     * ⛔ 小米电视对 `ACTION_MANAGE_UNKNOWN_APP_SOURCES`、`APPLICATION_DETAILS_SETTINGS`
+     *    都不响应（resolve 直接 No activity found），必须兜底到它自己的
+     *    `com.xiaomi.mitv.settings/.entry.SecurityActivity`。每一步都先 resolve
+     *    再 start，失败继续试下一个，绝不静默吞掉。
+     */
+    fun openInstallPermissionSettings(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        val pkgUri = Uri.parse("package:${context.packageName}")
+        val candidates = listOf(
+            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, pkgUri),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkgUri),
+            Intent().setComponent(
+                ComponentName(
+                    "com.xiaomi.mitv.settings",
+                    "com.xiaomi.mitv.settings.entry.SecurityActivity",
+                ),
+            ),
+            Intent(Settings.ACTION_SECURITY_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS),
+            Intent().setComponent(
+                ComponentName(
+                    "com.xiaomi.mitv.settings",
+                    "com.xiaomi.mitv.settings.entry.MainActivity",
+                ),
+            ),
+        )
+        for (intent in candidates) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (intent.component == null &&
+                intent.resolveActivity(context.packageManager) == null
+            ) {
+                continue
+            }
+            try {
+                context.startActivity(intent)
+                Log.i(TAG, "已打开安装权限设置页：${intent.component ?: intent.action}")
+                return true
+            } catch (e: Exception) {
+                Log.w(TAG, "打不开设置页 ${intent.component ?: intent.action}", e)
+            }
         }
+        Log.w(TAG, "所有「安装未知应用」设置页都打不开")
+        return false
     }
 
     // ------------------------------------------------------------------
