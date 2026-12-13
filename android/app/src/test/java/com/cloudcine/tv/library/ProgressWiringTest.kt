@@ -104,7 +104,7 @@ class ProgressWiringTest {
     }
 
     @Test
-    fun `LibraryActivity 挂上了三个触发时机`() {
+    fun `LibraryActivity 挂上了四个触发时机`() {
         val code = codeOnly(read("LibraryActivity.kt"))
         assertTrue(
             "LibraryActivity 没有建 `ProgressSync(...)`",
@@ -122,12 +122,27 @@ class ProgressWiringTest {
             "找不到 30 分钟的定时器（`progressSyncTick`）",
             code.contains("progressSyncTick"),
         )
+        // 2026-12-13：PC 上「清理播放进度」之后电视最多要等半小时才拉到 ——
+        // 补一个「回到前台」的时机（带 3 分钟节流）。
+        assertTrue(
+            "找不到回到前台补拉（`ProgressSyncGate.claimForegroundSync()`）",
+            code.contains("ProgressSyncGate.claimForegroundSync()"),
+        )
+        assertTrue(
+            "回到前台补拉没有走 `syncProgressSilently(\"回到前台\")`",
+            code.contains("""syncProgressSilently("回到前台")"""),
+        )
         // ⛔ 三个延迟/周期触发的 Runnable **每一个**都要在 onDestroy 里取消。
         //    漏掉哪个，页面销毁后它才跑，而 `syncSilently` 第一步就读库 ⇒
         //    `LibraryDb.require()` 把**刚 close() 的库重新打开**，留下一个再也
         //    没人关的句柄（本工程每个页面一个 Activity，来回切几次就攒几个）。
         //    这也逼着它们必须是**具名字段**：匿名 lambda 根本 removeCallbacks 不掉。
-        for (name in listOf("progressSyncTick", "progressLaunchSync", "progressAfterPlayerSync")) {
+        for (name in listOf(
+            "progressSyncTick",
+            "progressLaunchSync",
+            "progressAfterPlayerSync",
+            "progressForegroundSync",
+        )) {
             assertTrue(
                 "onDestroy 里没有 `root.removeCallbacks($name)` —— 这个 Runnable 会读库，" +
                     "页面销毁后跑起来会把已 close() 的 LibraryDb 重新打开且永不关闭。",

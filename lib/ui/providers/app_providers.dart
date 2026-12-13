@@ -705,10 +705,17 @@ class ProgressSyncTrigger extends Notifier<int> {
   DateTime? _lastRequestAt;
 
   /// 请求同步一次。返回是否真的发起了（被节流时返回 `false`）。
-  bool request() {
+  ///
+  /// [force] = 绕过 20 秒节流。**只给「清理播放进度」用**：那是用户明确
+  /// 要求「把这条进度作废」，结果必须立刻写到网盘上 —— 否则另一台设备
+  /// 要等最多 30 分钟才看得到（2026-12-13 用户报「PC 清理了电视没同步」）。
+  /// 普通进度回报不加这个参数：连播时一集一集退出会变成一串上传。
+  bool request({bool force = false}) {
     final now = DateTime.now();
     final last = _lastRequestAt;
-    if (last != null && now.difference(last) < const Duration(seconds: 20)) {
+    if (!force &&
+        last != null &&
+        now.difference(last) < const Duration(seconds: 20)) {
       return false;
     }
     _lastRequestAt = now;

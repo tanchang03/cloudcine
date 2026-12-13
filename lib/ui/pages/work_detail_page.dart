@@ -1441,6 +1441,10 @@ class _ClearProgressButtonState extends ConsumerState<_ClearProgressButton> {
       // ⛔ 不能只 invalidate：播放进度信号是这一页既有的刷新通道，
       //    走同一条路才不会出现「清理完进度条还在、下次进来才消失」。
       ref.read(playbackProgressSignalProvider.notifier).bump();
+      // ⛔ 清理是**作废**语义，必须立刻上传：只推 UI 刷新的话，网盘上那份
+      //    还是旧进度，另一台设备（电视）要等最多 30 分钟才看得到 ——
+      //    2026-12-13 用户报的就是这个。`force` 绕过 20 秒节流。
+      ref.read(progressSyncTriggerProvider.notifier).request(force: true);
       messenger.showSnackBar(
         SnackBar(
           behavior: SnackBarBehavior.floating,

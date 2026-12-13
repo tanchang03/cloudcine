@@ -208,6 +208,69 @@ class ProgressStoreTest {
     }
 
     @Test
+    fun `clearItems 写墓碑：续播点与最大位置都清空`() {
+        val s = makeStore()
+        s.recordPlayed("a", 1000)
+        s.recordResume("a", 12_000)
+        s.recordMax("a", 30_000)
+
+        assertEquals(1, s.clearItems(listOf("a")))
+
+        val e = s.book["a"]!!
+        assertNull(e.resumeMs)
+        assertNull(e.maxMs)
+        assertNull(e.playedAtSec)
+        // 同一次测试里 `record*` 已经把 u 顶到 now，严格大于 ⇒ now + 1。
+        assertEquals(now + 1, e.clearedAtSec)
+        assertFalse(e.clearedKeepsPlayed)
+    }
+
+    @Test
+    fun `⛔ 清除的时间戳必须严格大于旧值 —— 同一秒也要 +1`() {
+        val s = makeStore()
+        s.recordResume("a", 12_000)
+        val oldU = s.book["a"]!!.updatedAtSec
+
+        // 时钟没有前进（同一秒内点了「清理」）。
+        s.clearItems(listOf("a"))
+
+        val e = s.book["a"]!!
+        assertTrue("墓碑必须赢过旧的自己", e.updatedAtSec > oldU)
+        assertEquals(e.updatedAtSec, e.clearedAtSec)
+    }
+
+    @Test
+    fun `只清进度条的墓碑保留已看，并带 k 标记`() {
+        val s = makeStore()
+        s.recordPlayed("a", 1000)
+        s.recordMax("a", 30_000)
+
+        s.clearItems(listOf("a"), clearPlayed = false)
+
+        val e = s.book["a"]!!
+        assertNull(e.resumeMs)
+        assertNull(e.maxMs)
+        assertEquals(1000L, e.playedAtSec)
+        assertTrue(e.clearedKeepsPlayed)
+        assertEquals(1, e.toJson()["k"])
+    }
+
+    @Test
+    fun `墓碑落盘后读回来仍然是墓碑`() {
+        val s = makeStore()
+        s.recordResume("a", 12_000)
+        s.clearItems(listOf("a"))
+        s.flush()
+
+        val again = makeStore()
+        again.load()
+        val e = again.book["a"]!!
+        assertNull(e.resumeMs)
+        assertNull(e.maxMs)
+        assertTrue(e.isCleared)
+    }
+
+    @Test
     fun `文件名与网盘上那份同名`() {
         assertEquals("playback_progress.json", ProgressStore.FILE_NAME)
         assertEquals("playback_progress.json", file.name)

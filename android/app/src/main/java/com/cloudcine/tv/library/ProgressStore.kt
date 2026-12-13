@@ -208,6 +208,58 @@ class ProgressStore(
         )
     }
 
+    /**
+     * 清除这些条目的播放进度（简介页「清理播放进度」的写入口）。
+     *
+     * ## ⛔ 写的是**墓碑**，不是删除
+     *
+     * 直接 `data.items.remove(id)` 的话，下一轮同步会把网盘上另一台设备的
+     * 旧进度合回来 —— 用户点了「清理」，半小时后进度条又满了。墓碑的
+     * [ProgressEntry.clearedAtSec] 参与 LWW，清除结果才能跨端生效。
+     *
+     * ## 时间戳必须**严格大于**被清掉的那一条
+     *
+     * [ProgressEntry.mergedWith] 在时间戳相等时「保留自己」。沿用
+     * [nextUpdated] 的「取现在与旧值的较大者」时，如果旧值恰好也在这一秒，
+     * 墓碑的 `u` 就会等于旧值 —— 另一台设备拿旧进度与它合并时也会「保留
+     * 自己」，清除就传不过去。所以相等时**再 +1 秒**（与 PC 端同一行）。
+     *
+     * @param clearPlayed 是否连「已看」标记一起清。`true` = 完全回到没看过
+     *   （进度条消失、从第一集重新开始）；`false` = 只清进度条，保留已读。
+     * @return 实际改动的条目数（0 = 这些条目本来就没有进度）。
+     */
+    @Synchronized
+    fun clearItems(
+        itemIds: Iterable<String>,
+        clearPlayed: Boolean = true,
+    ): Int {
+        load()
+        var changed = 0
+        for (id in itemIds) {
+            if (id.isEmpty()) continue
+            val prev = data[id]
+            val nowSec = nextUpdated(prev?.updatedAtSec)
+            val clearSec = if (prev != null && nowSec <= prev.updatedAtSec) {
+                prev.updatedAtSec + 1
+            } else {
+                nowSec
+            }
+            val next = ProgressEntry(
+                resumeMs = null,
+                maxMs = null,
+                playedAtSec = if (clearPlayed) null else prev?.playedAtSec,
+                clearedAtSec = clearSec,
+                clearedKeepsPlayed = !clearPlayed,
+                updatedAtSec = clearSec,
+            )
+            if (prev != null && prev.sameAs(next)) continue
+            data[id] = next
+            changed++
+        }
+        if (changed > 0) markDirty()
+        return changed
+    }
+
     // ------------------------------------------------------------------
     // 作品级的片头 / 片尾（进度文件 v2）
     // ------------------------------------------------------------------

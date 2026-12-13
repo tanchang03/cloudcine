@@ -565,6 +565,15 @@ class LibraryActivity : Activity() {
     private var overlayOnPick: ((Int) -> Unit)? = null
 
     /**
+     * 这一页现在是不是在前台。
+     *
+     * ⛔ 不用 `isResumed`：本工程的页面是裸 `android.app.Activity`（不引
+     *    AppCompat / Fragment），那个属性在 Fragment 与 ComponentActivity 上，
+     *    这里根本不存在（编译期就报 Unresolved reference）。
+     */
+    private var resumed = false
+
+    /**
      * 「要退出云影吗？」确认框（见 [handleBack] 的第 ③ 步）。
      *
      * ⛔ 媒体库是 App 的首页（`MainActivity` 启动完自己 `finish()` 了），所以
@@ -710,8 +719,30 @@ class LibraryActivity : Activity() {
      */
     override fun onResume() {
         super.onResume()
+        resumed = true
         MissingReceipts.take()?.let { confirmMissingItem(it) }
+        // ── 回到前台补拉一次进度 ────────────────────────────────────
+        //
+        // 2026-12-13 现场：用户在 PC 上「清理播放进度」，电视端迟迟看不到 ——
+        // 因为电视只在启动 / 退出播放器 / 每 30 分钟拉一次，中间最多差半小时。
+        // 回到前台是最自然的补拉时机；3 分钟的节流挡掉「文件列表来回切」那种
+        // 高频重建（见 [ProgressSyncGate.claimForegroundSync]）。
+        //
+        // ⛔ 必须延迟：`onResume` 正处在首帧路径上，同步要列网盘目录。
+        if (ProgressSyncGate.launchSyncClaimed &&
+            ProgressSyncGate.claimForegroundSync()
+        ) {
+            root.postDelayed(progressForegroundSync, PROGRESS_SYNC_FOREGROUND_DELAY_MS)
+        }
     }
+
+    override fun onPause() {
+        resumed = false
+        super.onPause()
+    }
+
+    /** 回到前台补拉一次进度（延迟 [PROGRESS_SYNC_FOREGROUND_DELAY_MS]）。 */
+    private val progressForegroundSync = Runnable { syncProgressSilently("回到前台") }
 
     override fun onDestroy() {
         // ⛔ 先停扫描再关库：扫描线程可能正卡在一次 `applyScanItems` 的写事务里，
@@ -728,6 +759,7 @@ class LibraryActivity : Activity() {
         root.removeCallbacks(progressSyncTick)
         root.removeCallbacks(progressLaunchSync)
         root.removeCallbacks(progressAfterPlayerSync)
+        root.removeCallbacks(progressForegroundSync)
         super.onDestroy()
         // ⛔ 必须关：留着连接的话，下次 `rawBytes()` 会读到一份「少最后几次写入」
         //    的库（理由见 `LibraryDb.rawBytes` 的文档）。
@@ -1559,6 +1591,84 @@ class LibraryActivity : Activity() {
                 return@run
             }
             reloadCurrentItems(statusAfter = done)
+        }
+    }
+
+    /**
+     * 「清理播放进度」的入口。
+     *
+     * ## 为什么先查库、再弹确认框
+     *
+     * 确认框要写清「清几集」—— 那是用户唯一能判断这一下动多少的依据；同时
+     * 一部剧可能有两百条媒体项，不能在主线程数。查不到进度时**不弹框**，
+     * 直接在状态行说明，避免给一个点了没反应的菜单项。
+     *
+     * ## 清理的语义（与 PC 端同一套）
+     *
+     * 进度条归零 + 已看标记一起清（= 完全回到没看过），所以作品会从
+     * 「最近播放」里退出，点播放从第一集开始。这是「二次追剧」的完整语义；
+     * 只想清进度条、保留已看的场景本轮不做（电视上没有第二层选择，多一问
+     * 反而更容易误触）。
+     */
+    private fun confirmClearProgress(w: Work) {
+        if (busy) {
+            status.text = "正在${busyWhat}，请稍候…"
+            return
+        }
+        val prev = status.text
+        status.text = "正在检查「${w.title}」的播放进度…"
+        Bg.run({ db.itemsForWork(w.key) }) { list, err ->
+            if (err != null) {
+                status.text = "检查失败：${err.message}"
+                Log.w(TAG, "检查播放进度失败：${w.key}", err)
+                return@run
+            }
+            val ids = (list ?: emptyList())
+                .filter {
+                    it.resumePositionMs != null ||
+                        it.maxPositionMs != null ||
+                        it.lastPlayedAt != null
+                }
+                .map { it.id }
+            status.text = prev
+            if (ids.isEmpty()) {
+                status.text = "「${w.title}」没有可清理的播放进度"
+                return@run
+            }
+            showOverlay(
+                titleText = "清理「${w.title}」的播放进度？",
+                labels = listOf("取消", "清理 ${ids.size} 集（含已看标记）"),
+            ) { index ->
+                hideOverlay()
+                if (index == 1) clearProgress(w, ids)
+            }
+        }
+    }
+
+    /**
+     * 真正去清：进度库墓碑 + 投影列 + 原地刷新 + **立刻同步一轮**。
+     *
+     * ⛔ 清完必须立刻 `syncProgressSilently("清理进度")`：只写本地的话，网盘上
+     *    那份还是旧进度，另一台设备要等最多 30 分钟才看得到（PC 端原来就是
+     *    这样，2026-12-13 用户报「PC 清理了电视没同步」）。
+     */
+    private fun clearProgress(w: Work, ids: List<String>) {
+        status.text = "正在清理「${w.title}」的播放进度…"
+        Bg.run({ db.clearPlaybackProgress(ids, clearPlayed = true) }) { n, err ->
+            if (err != null) {
+                status.text = "清理失败：${err.message}"
+                Log.w(TAG, "清理播放进度失败：${w.key}", err)
+                return@run
+            }
+            Log.i(TAG, "已清理「${w.title}」的 $n 集播放进度")
+            val done = "已清理「${w.title}」的 $n 集播放进度 · 正在同步到网盘"
+            if (level == Level.ITEMS && currentWork?.key == w.key) {
+                reloadCurrentItems(statusAfter = done)
+            } else {
+                loadWorks()
+                status.text = done
+            }
+            syncProgressSilently("清理进度")
         }
     }
 
@@ -3182,6 +3292,9 @@ class LibraryActivity : Activity() {
                 // ⛔ 刮削入口紧跟在播放后面：它是**对这一部作品**的动作，
                 //    和「同步 / 备份」那种全局动作不是一类。
                 actions.add("手动刮削「${cur.title}」" to { openScrape(cur) })
+                // 「清理播放进度」与 PC 端同名入口，走同一条进度同步通道。
+                // 放在刮削之后、片头/片尾之前：它也是「对这一部作品」的动作。
+                actions.add("清理「${cur.title}」的播放进度…" to { confirmClearProgress(cur) })
                 // ⛔ 只在**真的学过**的时候出现（`canClearLearnedSkip`）。给一颗
                 //    点了没反应的菜单项比不给更糟；而它必须是菜单项、不是动作
                 //    胶囊 —— 胶囊行有一条「选集恒在最后」的排序红线，且这是
@@ -3219,6 +3332,7 @@ class LibraryActivity : Activity() {
                 //    菜单里的顺序与按键习惯保持一致，用户才不会觉得菜单是另一套。
                 actions.add("「${cur.title}」简介页 / 选集" to { openWork(cur) })
                 actions.add("播放「${cur.title}」（续播）" to { playWork(cur) })
+                actions.add("清理「${cur.title}」的播放进度…" to { confirmClearProgress(cur) })
                 // ⛔ 光标停在哪一部，就要能直接删那一部 —— 这是**对这一部作品**
                 //    的动作，不该逼用户先按「批量移除」进多选、再勾、再按工具条
                 //    （2026-10-24 现场：用户原话「菜单中只有多选删除，为啥不能
@@ -4368,7 +4482,32 @@ class LibraryActivity : Activity() {
                 "[进度] $why：${out.message}（播种 ${out.seeded}、合入 ${out.mergedIn}、" +
                     "回填 ${out.applied}）",
             )
+            // ⛔ 合并/回填改的是库列，而这一页早就画好了 —— 不重画的话，用户
+            //    在 PC 上清理了进度、电视也拉下来了，眼前却还是旧进度条和旧
+            //    「最近播放」排序（2026-12-13 用户报「没同步」就是这么来的：
+            //    数据其实到了，界面没变）。
+            //
+            // 只有**真的改了东西**才重画：一轮空同步（绝大多数时候）重画整面
+            // 海报墙是白费，而且会把用户正在滚的位置打断。
+            if (out.mergedIn > 0 || out.applied > 0) refreshAfterProgressSync(why)
         }
+    }
+
+    /**
+     * 进度同步真的改了库之后，把当前这一页重画一遍。
+     *
+     * ⛔ 两种层级分开处理：作品墙上要重查（「最近播放」的排序与角标都变了），
+     *    简介页上只需要原地重读这一部的条目（不能被踢回作品墙）。
+     * ⛔ 只在 `isResumed` 时做：同步可能在页面已经退到后台时才回来，那时重画
+     *    没有意义，反而会在用户切回来的一瞬间闪一下。
+     */
+    private fun refreshAfterProgressSync(why: String) {
+        if (!resumed) return
+        when (level) {
+            Level.WORKS -> loadWorks()
+            Level.ITEMS -> reloadCurrentItems()
+        }
+        Log.i(TAG, "[进度] $why：库已更新，重画当前页（${level.name}）")
     }
 
     /**
@@ -5988,6 +6127,15 @@ class LibraryActivity : Activity() {
          *    让「刚看完一集、换台电视接着看」这个场景多等一会儿。
          */
         const val PROGRESS_SYNC_AFTER_PLAYER_DELAY_MS = 2_000L
+
+        /**
+         * 回到前台后，隔多久补拉一次进度（毫秒）。
+         *
+         * ⛔ 5 秒而不是 0：`onResume` 就在首帧路径上，而这一轮要列网盘目录。
+         *    用户切回来最先看到的是海报墙，晚 5 秒他察觉不到；节流由
+         *    [ProgressSyncGate.claimForegroundSync] 负责（3 分钟一次）。
+         */
+        const val PROGRESS_SYNC_FOREGROUND_DELAY_MS = 5_000L
 
         const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
         const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT

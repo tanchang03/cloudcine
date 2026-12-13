@@ -322,9 +322,14 @@ object ProgressSyncGate {
     @Volatile
     private var launched = false
 
+    /** 上一次「回到前台补拉」的时刻（Unix 毫秒）。0 = 还没跑过。 */
+    @Volatile
+    private var lastForegroundAtMs = 0L
+
     /** 「本次启动」的零点 —— 由 `MainActivity.onCreate` 调。 */
     fun beginLaunch() {
         launched = false
+        lastForegroundAtMs = 0L
     }
 
     /**
@@ -338,6 +343,39 @@ object ProgressSyncGate {
     fun claimLaunchSync(): Boolean {
         if (launched) return false
         launched = true
+        return true
+    }
+
+    /**
+     * 本次启动的「启动同步」有没有被认领过。
+     *
+     * 给「回到前台补拉」当前置条件：`onResume` 紧跟在 `onCreate` 后面，
+     * 那时启动同步还没跑（延迟 12 秒）。不挡的话每次冷启动都会在 5 秒后
+     * 白跑一轮，12 秒后再跑一轮 —— 同一份进度文件列两次目录。
+     */
+    val launchSyncClaimed: Boolean get() = launched
+
+    /**
+     * 认领「回到前台补拉一次」。
+     *
+     * ## 为什么需要它（2026-12-13 现场）
+     *
+     * 用户报「PC 上清理了播放进度，电视没同步」。数据本身是对的 —— 电视只在
+     * **启动 / 退出播放器 / 每 30 分钟**拉一次，PC 改完到电视下一次拉之间
+     * 最多差半小时，用户看到的就是「没同步」。
+     *
+     * 电视被遥控器唤醒 / 从别的 App 切回来时 `onResume` 一定会走一次，这是
+     * 最自然的补拉时机。但不能每次都拉：本页在「文件列表」「刮削页」之间
+     * 来回切都会重建并 `onResume`，那样会变成一分钟好几次网盘请求。
+     *
+     * [minIntervalMs] 就是这个节流窗口（默认 3 分钟），并且**在发起时**认领 ——
+     * 与 [claimLaunchSync] 同一条理由：同步慢的时候页面可能已经重建过。
+     */
+    @Synchronized
+    fun claimForegroundSync(minIntervalMs: Long = 3 * 60 * 1000L): Boolean {
+        val now = System.currentTimeMillis()
+        if (now - lastForegroundAtMs < minIntervalMs) return false
+        lastForegroundAtMs = now
         return true
     }
 }

@@ -844,6 +844,82 @@ class LibraryDb(
     }
 
     /**
+     * 清除这些条目的播放进度（简介页「清理播放进度」）。
+     *
+     * ## ⛔ 必须**先写进度库墓碑、再清投影列**
+     *
+     * 进度库是真源，也是下一轮同步的判据。先清投影再写墓碑的话，万一中途
+     * 失败，下一轮会按「库里没有进度」播种，把网盘上的旧进度合回来 ——
+     * 用户点了「清理」，半小时后进度条又满了。
+     *
+     * ## 清除的范围（与 PC 端 `clearPlaybackProgress` 逐项一致）
+     *
+     *   * 一定清：续播点（`resume_position_ms`）与历史最大位置
+     *     （`max_position_ms`）—— 简介页每行底下那条进度条读的就是后者；
+     *   * [clearPlayed] 为真时，连「已看」标记（`last_played_at`）一起清，
+     *     并重算 `media_works.last_played_at`，让「最近播放」立刻反映出来。
+     *
+     * @return 处理了多少个条目（入参去重后的数量）。
+     */
+    @Synchronized
+    fun clearPlaybackProgress(
+        itemIds: Iterable<String>,
+        clearPlayed: Boolean = true,
+    ): Int {
+        val ids = itemIds.filter { it.isNotEmpty() }.distinct()
+        if (ids.isEmpty()) return 0
+
+        // 1. 真源：墓碑 + 立刻落盘（理由见方法文档）。
+        progress?.let {
+            it.clearItems(ids, clearPlayed = clearPlayed)
+            it.flush()
+        }
+
+        // 2. 投影列。
+        val d = require()
+        var changed = 0
+        d.beginTransaction()
+        try {
+            val values = ContentValues().apply {
+                putNull("resume_position_ms")
+                putNull("max_position_ms")
+                if (clearPlayed) putNull("last_played_at")
+            }
+            for (chunk in ids.chunked(SQL_CHUNK)) {
+                val placeholders = chunk.joinToString(",") { "?" }
+                changed += d.update(
+                    "media_items",
+                    values,
+                    "id IN ($placeholders)",
+                    chunk.toTypedArray(),
+                )
+            }
+
+            if (changed > 0) {
+                // 3. 「最近播放」是 `media_works.last_played_at` 的冗余列。
+                //    ⛔ 清掉已看标记时**不能**用 `COALESCE` 兜底：清除的语义
+                //    就是允许它变空（与 PC 端同一条）。
+                val sub = "SELECT MAX(mi.last_played_at) FROM media_items mi " +
+                    "WHERE mi.group_key = media_works.key " +
+                    "OR mi.group_key IN (SELECT s.key FROM media_works s " +
+                    "WHERE s.merged_into = media_works.key)"
+                d.execSQL(
+                    if (clearPlayed) {
+                        "UPDATE media_works SET last_played_at = ($sub)"
+                    } else {
+                        "UPDATE media_works SET last_played_at = COALESCE(($sub), last_played_at)"
+                    },
+                )
+            }
+            d.setTransactionSuccessful()
+        } finally {
+            d.endTransaction()
+        }
+        Log.i(TAG, "[进度] 清理播放进度：${ids.size} 条待清、$changed 行落到投影")
+        return ids.size
+    }
+
+    /**
      * 把某条样本标成**负样本**（用户撤销 / 明确否掉）。
      *
      * 撤销是「你学错了」这个判断的唯一来源，比正样本稀有得多，所以要单独留痕
